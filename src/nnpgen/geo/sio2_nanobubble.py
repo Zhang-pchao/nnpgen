@@ -39,7 +39,6 @@ SPECIES_TEMPLATE_FILES = {
     "OH": "OH-.xyz",
 }
 PLACEMENT_ORDER = ("N2", "Na", "Cl", "H3O", "OH", "H2O")
-DEFAULT_ELEMENT_ORDER = ("H", "O", "N", "Na", "Cl", "Ti", "C", "Si")
 CELL_ZERO_TOLERANCE = 1.0e-5
 
 
@@ -180,8 +179,9 @@ def add_sio2_nanobubble_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--packmol-tolerance", type=float, default=None, help="Defaults to --min-inserted-distance.")
     parser.add_argument("--max-attempts-per-object", type=int, default=25000)
     parser.add_argument("--atom-z-slack", type=float, default=0.25)
-    parser.add_argument("--seed", type=int, default=20260523)
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--estimate-only", action="store_true", help="Write count/geometry summary without inserting species.")
+    parser.add_argument("--type-map", default="", help="Comma-separated LAMMPS element order; default is sorted present elements.")
     parser.add_argument("--skip-lammps-data", action="store_true", help="Do not write ASE LAMMPS atomic data.")
     parser.add_argument("--write-run-scripts", action="store_true", help="Write reusable shell and SLURM scripts.")
     parser.add_argument("--run-script-dir", type=Path, default=None, help="Directory for reusable run scripts.")
@@ -771,10 +771,11 @@ def json_safe(value):
     return value
 
 
-def lammps_specorder(symbols: Iterable[str]) -> List[str]:
+def lammps_specorder(symbols: Iterable[str], requested: str = "") -> List[str]:
     present = set(symbols)
-    order = list(DEFAULT_ELEMENT_ORDER)
-    order.extend(sorted(present.difference(order)))
+    order = [v.strip() for v in requested.split(",") if v.strip()] if requested else sorted(present)
+    if len(order) != len(set(order)) or present.difference(order):
+        raise ValueError("type-map must be unique and cover all present elements")
     return order
 
 
@@ -798,7 +799,7 @@ def write_outputs(
     data_path = out_dir / f"{prefix}.atomic.data"
     summary_path = out_dir / f"{prefix}.summary.json"
     validation_path = out_dir / f"{prefix}.validation.csv"
-    specorder = lammps_specorder(combined.get_chemical_symbols() if combined is not None else slab.get_chemical_symbols())
+    specorder = lammps_specorder(combined.get_chemical_symbols() if combined is not None else slab.get_chemical_symbols(), args.type_map)
     atom_type_order = {element: i + 1 for i, element in enumerate(specorder)}
 
     lammps_status = "skipped"

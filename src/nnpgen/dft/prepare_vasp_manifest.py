@@ -84,7 +84,7 @@ def _parse_poscar_elements_remote(host: str, poscar_path_remote: str) -> List[st
     line = _ssh(host, cmd).strip()
     elems = [x for x in line.split() if x]
     if not elems:
-        raise ValueError('Failed to parse POSCAR elements on server 15: {0}'.format(poscar_path_remote))
+        raise ValueError('Failed to parse POSCAR elements on the configured target: {0}'.format(poscar_path_remote))
 
     for elem in elems:
         if elem not in SUPPORTED_ELEMENTS:
@@ -171,13 +171,13 @@ def _build_run_pbs_text(task_name: str, task_dir_15: str, queue: str, nodes_expr
 
 
 def add_prepare_vasp_from_manifest_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('--manifest', required=True, help='Path to manifest json on server 11')
+    parser.add_argument('--manifest', required=True, help='Path to workflow manifest JSON')
     parser.add_argument('--job-name', default='', help='Override job name; default from manifest')
-    parser.add_argument('--target-root-15', default=str(ALLOWED_15_RUN_ROOT), help='Must stay under .../SiO2/run or .../SiO2/smoke')
+    parser.add_argument('--target-root-15', default=str(ALLOWED_15_RUN_ROOT), help='Must stay under the configured VASP run or smoke root')
     parser.add_argument('--ncore', type=int, default=24)
-    parser.add_argument('--queue', default='normal3')
-    parser.add_argument('--nodes-expr', default='node39:ppn=24')
-    parser.add_argument('--walltime', default='1000:00:00')
+    parser.add_argument('--queue', required=True)
+    parser.add_argument('--nodes-expr', required=True)
+    parser.add_argument('--walltime', required=True)
     parser.add_argument('--mpirun-np', type=int, default=24)
     parser.add_argument('--host-15', default=DEFAULT_REMOTE_HOST)
 

@@ -151,12 +151,23 @@ COMMANDS: Dict[str, Dict[str, CommandSpec]] = {
         ),
     },
     "dataset": {
+        "force-records-to-lmdb": CommandSpec("Convert checksummed force-only NPZ records to LMDB.", module="nnpgen.dataset.force_records"),
         "dpdata-to-extxyz": CommandSpec("Convert DP data to Extended XYZ.", module="nnpgen.dataset.dpdata_to_extxyz"),
         "vasp-to-dpdata": CommandSpec("Convert VASP OUTCAR/POSCAR outputs to DP data.", module="nnpgen.dataset.vasp_sp2dpdata"),
         "validate-dpdata": CommandSpec(
             "Validate RAW, NPY, set.000, and type metadata.",
             add_args="nnpgen.dataset.validation:add_validation_arguments",
             runner="nnpgen.dataset.validation:run_validation",
+        ),
+        "abacus-to-dpdata": CommandSpec(
+            "Convert converged ABACUS energy/force outputs to DP NPY data.",
+            add_args="nnpgen.dataset.abacus_to_dpdata:add_arguments",
+            runner="nnpgen.dataset.abacus_to_dpdata:run",
+        ),
+        "compare-labels": CommandSpec(
+            "Compare energy and force labels in two DP NPY datasets.",
+            add_args="nnpgen.dataset.label_compare:add_arguments",
+            runner="nnpgen.dataset.label_compare:run",
         ),
         "split-train-test": CommandSpec("Split DP datasets into train/test roots.", module="nnpgen.dataset.split_train_test"),
         "check-run-systems": CommandSpec("Validate DeepMD run.json system paths.", module="nnpgen.dataset.check_run_systems"),
@@ -187,13 +198,22 @@ COMMANDS: Dict[str, Dict[str, CommandSpec]] = {
             runner="nnpgen.dataset.lmdb:run_compare",
         ),
     },
+    "analysis": {
+        "water-extract": CommandSpec("Extract periodic water structure features.", module="nnpgen.analysis.water_structure", argv_prefix=("extract",)),
+        "water-compare": CommandSpec("Compare arbitrary water feature groups.", module="nnpgen.analysis.water_compare"),
+    },
     "geo": {
         "build-sio2-nanobubble": CommandSpec(
             "Build an alpha-SiO2 slab plus hemispherical N2 nanobubble solution model.",
             module="nnpgen.geo.sio2_nanobubble",
         ),
+        "build-sio2-nanodroplet": CommandSpec(
+            "Build an alpha-SiO2 slab plus a spherical pure-water nanodroplet.",
+            module="nnpgen.geo.sio2_nanodroplet",
+        ),
     },
     "train": {
+        "paired-benchmark": CommandSpec("Report paired LAMMPS loop timings.", module="nnpgen.train.paired_benchmark"),
         "fill-finetune-systems": CommandSpec("Fill DeepMD fine-tuning systems arrays.", module="nnpgen.train.finetune"),
         "predict-poscar": CommandSpec("Predict POSCAR structures with DeepMD and export DP data.", module="nnpgen.train.predict_poscar"),
         "dp-test": CommandSpec(

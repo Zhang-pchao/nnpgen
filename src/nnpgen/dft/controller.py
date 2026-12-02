@@ -52,9 +52,9 @@ DEFAULT_RUN_ROOT_27 = ALLOWED_27_ROOT / 'run' / DEFAULT_JOB_NAME
 DEFAULT_RUN_ROOT_28 = ALLOWED_27_USERS_ROOT / 'run' / DEFAULT_JOB_NAME
 
 SUPPORTED_ELEMENTS = set(ELEMENT_ORDER)
-AVOID_NODES = {'node01', 'node02', 'node33', 'node34', 'node36'}
-DEFAULT_SLURM_PARTITIONS = os.environ.get('NNPGEN_SLURM_PARTITIONS', 'standard')
-DEFAULT_SLURM_PARTITION_CORES = os.environ.get('NNPGEN_SLURM_PARTITION_CORES', 'standard=24')
+_PBS_POLICY = {}
+DEFAULT_SLURM_PARTITIONS = os.environ.get('NNPGEN_SLURM_PARTITIONS', '')
+DEFAULT_SLURM_PARTITION_CORES = os.environ.get('NNPGEN_SLURM_PARTITION_CORES', '')
 SLURM_IDLE_STATES = {'idle'}
 
 _SSH_EXTRA_ARGS = []
@@ -238,27 +238,21 @@ def _patch_incar_ncore(incar_text, ncore):
     return '\n'.join(out) + '\n'
 
 
+def _load_pbs_policy(path):
+    policy = json.loads(Path(path).read_text())
+    if not policy.get('nodes') or not policy.get('queue_order'):
+        raise ValueError('PBS policy requires nodes and queue_order')
+    for node, item in policy['nodes'].items():
+        if not node or item['queue'] not in policy['queue_order'] or int(item['cores']) <= 0:
+            raise ValueError('invalid PBS node policy')
+    if any(int(v) < 0 for v in policy.get('reserve', {}).values()):
+        raise ValueError('PBS reserves must be non-negative')
+    return policy
+
+
 def _node_queue_cores(node):
-    m = re.match(r'^node(\d+)$', node)
-    if not m:
-        return '', 0
-    n = int(m.group(1))
-    if node in {'node41', 'node42'}:
-        return 'normal4', 28
-    if node == 'node43':
-        return 'normal4', 32
-    if 33 <= n <= 40:
-        return 'normal3', 24
-    if 17 <= n <= 32:
-        return 'normal2', 20
-    if 1 <= n <= 16:
-        return 'normal1', 16
-    return '', 0
-
-
-def _node_number(node):
-    m = re.match(r'^node(\d+)$', node)
-    return int(m.group(1)) if m else 999
+    item = _PBS_POLICY.get('nodes', {}).get(node, {})
+    return item.get('queue', ''), int(item.get('cores', 0))
 
 
 def _parse_pestat_lines(text):
@@ -273,7 +267,7 @@ def _parse_pestat_lines(text):
         if len(parts) < 2:
             continue
         node = parts[0]
-        if not re.match(r'^node\d+$', node):
+        if node not in _PBS_POLICY.get('nodes', {}):
             continue
         state = parts[1].replace('*', '').lower()
         tasks = None
@@ -289,34 +283,20 @@ def _parse_pestat_lines(text):
 
 
 def _collect_submit_slots(host_15):
+    if not _PBS_POLICY:
+        raise ValueError('PBS submission requires --pbs-policy with explicit site node/queue mappings')
     rows = _parse_pestat_lines(_ssh(host_15, 'pestat'))
-    free = []
-    for r in rows:
-        if r['node'] in AVOID_NODES:
+    groups = {q: [] for q in _PBS_POLICY['queue_order']}
+    for row in rows:
+        if row['node'] in _PBS_POLICY.get('avoid_nodes', []):
             continue
-        if r['state'] != 'free':
-            continue
-        if r['tasks'] is not None and r['tasks'] != 0:
-            continue
-        free.append(r)
-
-    groups = {'normal1': [], 'normal2': [], 'normal3': [], 'normal4': []}
-    for r in free:
-        groups[r['queue']].append(r)
-
-    for q in groups:
-        groups[q].sort(key=lambda x: _node_number(x['node']))
-
-    if len(groups['normal1']) > 4:
-        groups['normal1'] = groups['normal1'][4:]
-    else:
-        groups['normal1'] = []
-
-    ordered = []
-    for q in ['normal3', 'normal4', 'normal2', 'normal1']:
-        ordered.extend(groups[q])
-
-    return ordered
+        if row['state'] == 'free' and row['tasks'] == 0:
+            groups[row['queue']].append(row)
+    slots = []
+    for queue, nodes in groups.items():
+        nodes.sort(key=lambda row: row['node'])
+        slots.extend(nodes[int(_PBS_POLICY.get('reserve', {}).get(queue, 0)):])
+    return slots
 
 
 def _parse_qstat_jobs(text):
@@ -841,55 +821,16 @@ def _write_record_md(record_path, manifest):
 
 
 def _ensure_scheduler_notes(notes_path, backend, slurm_cfg):
+    content = '# Scheduler configuration\n\n'
     if str(backend) in {'slurm', 'slurm_dual'}:
-        part_cores = slurm_cfg.get('partition_cores', {})
-        part_lines = []
-        for p in str(slurm_cfg.get('partitions', '')).split(','):
-            s = p.strip()
-            if not s:
-                continue
-            part_lines.append('- {0}: NCORE={1}'.format(s, part_cores.get(s, 'unset')))
-        if str(backend) == 'slurm_dual':
-            content = (
-                '# Server27+28 Scheduler Notes\n\n'
-                '- Backend: Slurm dual-host routing (odd systems -> host27, even systems -> host28).\n'
-                '- Host 27 target: {0}\n'
-                '- Host 28 target: {1}\n'
-                '- Excluded partition: p_debug.\n'
-                '- Allowed partitions: {2}\n'
-                '- Partition core mapping:\n'
-                '{3}\n'
-                '- Consistency: Slurm ntasks-per-node and INCAR NCORE always match selected partition core count.\n'
-            ).format(
-                slurm_cfg.get('host_27', ''),
-                slurm_cfg.get('host_28', ''),
-                slurm_cfg.get('partitions', ''),
-                '\n'.join(part_lines) if part_lines else '- none',
-            )
-        else:
-            content = (
-                '# Server27 Scheduler Notes\n\n'
-                '- Backend: Slurm on server 27.\n'
-                '- Excluded partition: p_debug.\n'
-                '- Allowed partitions: {0}\n'
-                '- Partition core mapping:\n'
-                '{1}\n'
-                '- Consistency: Slurm ntasks-per-node and INCAR NCORE always match selected partition core count.\n'
-            ).format(
-                slurm_cfg.get('partitions', ''),
-                '\n'.join(part_lines) if part_lines else '- none',
-            )
+        content += 'Explicit partition/core mapping; no site-specific exclusions are inferred.\n\n'
+        content += '```json\n' + json.dumps(slurm_cfg, indent=2, sort_keys=True) + '\n```\n'
     else:
-        content = (
-            '# Server15 Scheduler Notes\n\n'
-            '- Queue priority: normal3 > normal4 > normal2 > normal1.\n'
-            '- Reserve 4 free normal1 nodes for other users.\n'
-            '- Exclude nodes: node01 node02 node33 node34 node36.\n'
-            '- Core mapping: normal3=24, normal4 node41/node42=28, normal4 node43=32, normal2=20, normal1=16.\n'
-            '- Consistency: PBS ppn and INCAR NCORE always equal selected real cores.\n'
-        )
+        content += 'Explicit PBS node/queue policy; unlisted nodes are never selected.\n\n'
+        content += '```json\n' + json.dumps(_PBS_POLICY, indent=2, sort_keys=True) + '\n```\n'
     ensure_dir(notes_path.parent)
     notes_path.write_text(content)
+
 
 def _candidate_from_manifest_entry(e):
     if str(e.get('status', '')).lower() != 'finished':
@@ -1509,18 +1450,19 @@ def add_controller_arguments(parser):
     parser.add_argument('--stage1-run-root', default=str(DEFAULT_STAGE1_RUN_ROOT))
     parser.add_argument('--stage2-manifest', default=str(DEFAULT_STAGE2_MANIFEST))
     parser.add_argument('--record-path', default=str(DEFAULT_STAGE2_RECORD))
+    parser.add_argument('--pbs-policy', default='', help='JSON node/queue/core mapping, queue_order, reserve and avoid_nodes for PBS submission.')
     parser.add_argument('--backend', choices=['pbs', 'slurm', 'slurm_dual'], default='pbs')
-    parser.add_argument('--run-root-15', default=str(DEFAULT_RUN_ROOT_15))
-    parser.add_argument('--run-root-27', default=str(DEFAULT_RUN_ROOT_27))
-    parser.add_argument('--run-root-28', default=str(DEFAULT_RUN_ROOT_28))
-    parser.add_argument('--host-15', default=DEFAULT_REMOTE_HOST)
-    parser.add_argument('--host-27', default=os.environ.get('NNPGEN_SLURM_HOST', DEFAULT_REMOTE_HOST))
-    parser.add_argument('--host-28', default=os.environ.get('NNPGEN_SLURM_ALT_HOST', DEFAULT_REMOTE_HOST))
+    parser.add_argument('--pbs-run-root', '--run-root-15', dest='run_root_15', default=str(DEFAULT_RUN_ROOT_15))
+    parser.add_argument('--slurm-run-root', '--run-root-27', dest='run_root_27', default=str(DEFAULT_RUN_ROOT_27))
+    parser.add_argument('--slurm-alt-run-root', '--run-root-28', dest='run_root_28', default=str(DEFAULT_RUN_ROOT_28))
+    parser.add_argument('--pbs-host', '--host-15', dest='host_15', default=DEFAULT_REMOTE_HOST)
+    parser.add_argument('--slurm-host', '--host-27', dest='host_27', default=os.environ.get('NNPGEN_SLURM_HOST', DEFAULT_REMOTE_HOST))
+    parser.add_argument('--slurm-alt-host', '--host-28', dest='host_28', default=os.environ.get('NNPGEN_SLURM_ALT_HOST', DEFAULT_REMOTE_HOST))
     parser.add_argument('--remote-host', default='')
     parser.add_argument('--poll-seconds', type=int, default=1800)
     parser.add_argument('--inactivity-stop-hours', type=int, default=24)
     parser.add_argument('--stride', type=int, default=15)
-    parser.add_argument('--walltime', default='1000:00:00')
+    parser.add_argument('--walltime', required=True)
     parser.add_argument('--slurm-partitions', default=DEFAULT_SLURM_PARTITIONS)
     parser.add_argument('--slurm-partition-cores', default=DEFAULT_SLURM_PARTITION_CORES)
     parser.add_argument('--slurm-pin-node', action='store_true')
@@ -1543,6 +1485,12 @@ def add_controller_arguments(parser):
 
 
 def run_controller(args):
+    global _PBS_POLICY
+    _PBS_POLICY = _load_pbs_policy(args.pbs_policy) if args.pbs_policy else {}
+    if not args.no_submit and args.backend == 'pbs' and not _PBS_POLICY:
+        raise ValueError('PBS submission requires --pbs-policy')
+    if not args.no_submit and args.backend in {'slurm', 'slurm_dual'} and (not args.slurm_partitions or not args.slurm_partition_cores):
+        raise ValueError('Slurm submission requires explicit partition and core mappings')
     stage1_manifest_path = abs_path(args.stage1_manifest)
     stage1_run_root = abs_path(args.stage1_run_root)
     stage2_manifest_path = abs_path(args.stage2_manifest)
@@ -1803,9 +1751,9 @@ def add_controller_status_arguments(parser):
     parser.add_argument('--controller-state', default=str(DEFAULT_STAGE2_CONTROLLER_STATE))
     parser.add_argument('--pid-file', default=str(DEFAULT_STAGE2_PID_FILE))
     parser.add_argument('--backend', default='')
-    parser.add_argument('--host-15', default=DEFAULT_REMOTE_HOST)
-    parser.add_argument('--host-27', default=os.environ.get('NNPGEN_SLURM_HOST', DEFAULT_REMOTE_HOST))
-    parser.add_argument('--host-28', default=os.environ.get('NNPGEN_SLURM_ALT_HOST', DEFAULT_REMOTE_HOST))
+    parser.add_argument('--pbs-host', '--host-15', dest='host_15', default=DEFAULT_REMOTE_HOST)
+    parser.add_argument('--slurm-host', '--host-27', dest='host_27', default=os.environ.get('NNPGEN_SLURM_HOST', DEFAULT_REMOTE_HOST))
+    parser.add_argument('--slurm-alt-host', '--host-28', dest='host_28', default=os.environ.get('NNPGEN_SLURM_ALT_HOST', DEFAULT_REMOTE_HOST))
     parser.add_argument('--remote-host', default='')
     parser.add_argument('--ssh-key', default='')
     parser.add_argument('--ssh-config', default='')

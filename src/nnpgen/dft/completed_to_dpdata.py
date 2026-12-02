@@ -241,7 +241,7 @@ def run_stage2_completed_to_dpdata(args: argparse.Namespace) -> Dict[str, object
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Convert completed Stage-2 DFT groups to DP data on server 15")
+    parser = argparse.ArgumentParser(description="Convert completed Stage-2 DFT groups to DP data on the configured target")
     add_stage2_completed_to_dpdata_arguments(parser)
     args = parser.parse_args()
     run_stage2_completed_to_dpdata(args)

@@ -1,0 +1,3 @@
+include CHANGELOG.md CONTRIBUTING.md README_sio2_junction.md
+recursive-include docs *.md
+recursive-include examples *.toml

@@ -38,6 +38,8 @@ def test_sio2_nanobubble_small_build(tmp_path):
 
     out_dir = tmp_path / "out"
     argv = [
+        "--type-map",
+        "H,O,N,Na,Cl,Ti,C,Si",
         "--source-slab",
         str(slab_path),
         "--output-dir",

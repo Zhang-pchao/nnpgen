@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nnpgen"
-version = "0.2.0"
+version = "0.3.0"
 description = "Workflow toolkit for neural network potential generation"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -29,13 +29,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-md = ["ase", "mace-torch"]
+md = ["ase>=3.23", "mace-torch"]
 deepmd = ["deepmd-kit"]
 dataset = ["numpy"]
 lmdb = ["numpy", "lmdb", "msgpack"]
-geo = ["ase", "numpy"]
+geo = ["ase>=3.23", "numpy", "scipy"]
+analysis = ["numpy", "ase>=3.23"]
 plot = ["matplotlib", "numpy"]
-dev = ["pytest", "numpy", "ase"]
+dev = ["pytest", "numpy", "ase>=3.23"]
 
 [project.scripts]
 nnpgen = "nnpgen.cli:main"

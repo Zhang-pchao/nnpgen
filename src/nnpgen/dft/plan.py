@@ -20,17 +20,6 @@ from .pbs_template import build_ncore_patch_plan, infer_requested_ncore, parse_p
 from ..utils import abs_path, ensure_dir, slugify, write_json
 
 
-SUPPORTED_POTCAR_ELEMENTS = {'H', 'O', 'N', 'Na', 'Cl', 'Ti', 'C', 'Si'}
-
-REFERENCE_PBS_FALLBACK = {
-    'queue': 'normal3',
-    'nodes_expr': 'node39:ppn=24',
-    'node_name': 'node39',
-    'ppn': 24,
-    'mpirun_np': 24,
-    'walltime': '1000:00:00',
-}
-REFERENCE_INCAR_NCORE_FALLBACK = 24
 
 
 def _now() -> str:
@@ -54,7 +43,7 @@ def parse_poscar_element_order(poscar_path: Path) -> List[str]:
         raise ValueError('Invalid POSCAR element line: {0}'.format(poscar_path))
 
     for e in elems:
-        if e not in SUPPORTED_POTCAR_ELEMENTS:
+        if not re.fullmatch(r'[A-Z][a-z]?', e):
             raise ValueError('Unsupported element for POTCAR mapping: {0} ({1})'.format(e, poscar_path))
 
     return elems
@@ -75,7 +64,7 @@ def build_potcar_plan(elements_order: List[str], potcar_org_dir_15: Path, potcar
         'cat_target_dir_15': str(Path(potcar_cat_dir_15)),
         'cat_target_name': cat_name,
         'cat_target_path_15': str(cat_path),
-        'source_check': 'deferred_to_server_15',
+        'source_check': 'deferred_to_remote_target',
     }
 
 
@@ -92,12 +81,6 @@ def _frame_index_from_name(frame_name: str) -> int:
     return int(m.group(1))
 
 
-def _apply_pbs_fallback(pbs_info: Dict) -> Dict:
-    out = dict(pbs_info)
-    for key, value in REFERENCE_PBS_FALLBACK.items():
-        if out.get(key) in (None, ''):
-            out[key] = value
-    return out
 
 
 def _build_task_entry(
@@ -197,16 +180,13 @@ def run_vasp_plan(args: argparse.Namespace) -> Path:
     potcar_org_dir_15 = Path(args.potcar_org_dir_15)
     potcar_cat_dir_15 = Path(args.potcar_cat_dir_15)
 
-    pbs_info = _apply_pbs_fallback(parse_pbs_template(pbs_template_15))
+    pbs_info = parse_pbs_template(pbs_template_15)
 
     requested_ncore = args.requested_ncore
     if requested_ncore is None:
-        requested_ncore = infer_requested_ncore(pbs_info, default_ncore=REFERENCE_INCAR_NCORE_FALLBACK)
+        requested_ncore = infer_requested_ncore(pbs_info, default_ncore=None)
 
     ncore_plan = build_ncore_patch_plan(incar_template_15, requested_ncore)
-    if ncore_plan.get('template_ncore') is None:
-        ncore_plan['template_ncore'] = REFERENCE_INCAR_NCORE_FALLBACK
-        ncore_plan['will_patch'] = bool(ncore_plan['requested_ncore'] != ncore_plan['template_ncore'])
 
     tasks = []
     errors = []

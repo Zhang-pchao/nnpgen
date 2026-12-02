@@ -74,7 +74,7 @@ def build_ncore_patch_plan(incar_template_path: Path, requested_ncore: Optional[
     }
 
 
-def infer_requested_ncore(pbs_info: Dict, default_ncore: int = 24) -> int:
+def infer_requested_ncore(pbs_info: Dict, default_ncore: Optional[int] = None) -> Optional[int]:
     for key in ('ppn', 'mpirun_np'):
         value = pbs_info.get(key)
         if isinstance(value, int) and value > 0:

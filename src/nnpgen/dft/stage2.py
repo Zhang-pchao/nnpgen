@@ -337,11 +337,11 @@ def run_stage2_select(args: argparse.Namespace) -> Path:
 def add_stage2_prepare_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--stage2-manifest', default=str(STAGE2_DEFAULT_MANIFEST))
     parser.add_argument('--host-15', default=DEFAULT_REMOTE_HOST)
-    parser.add_argument('--queue', default='normal4')
+    parser.add_argument('--queue', required=True)
     parser.add_argument('--node-list', default='node41,node42,node43')
-    parser.add_argument('--ppn', type=int, default=28)
-    parser.add_argument('--ncore', type=int, default=28)
-    parser.add_argument('--walltime', default='1000:00:00')
+    parser.add_argument('--ppn', type=int, required=True)
+    parser.add_argument('--ncore', type=int, required=True)
+    parser.add_argument('--walltime', required=True)
 
 
 def _build_run_pbs(task_name: str, task_dir: str, queue: str, node: str, ppn: int, walltime: str) -> str:

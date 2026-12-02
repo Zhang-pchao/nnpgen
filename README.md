@@ -1,5 +1,7 @@
 # nnpgen
 
+Current release: **0.3.0**. See [changes](CHANGELOG.md), [portable analysis and migration](docs/portable-analysis.md), and [development policy](CONTRIBUTING.md).
+
 `nnpgen` is a portable Python toolkit for neural-network-potential workflows.
 It organizes structure preparation, ASE/MACE sampling, VASP task generation,
 dataset conversion, training helpers, and monitoring into reusable command
@@ -43,6 +45,7 @@ nnpgen dft --help
 nnpgen dataset --help
 nnpgen geo --help
 nnpgen train --help
+nnpgen analysis --help
 nnpgen monitor --help
 ```
 
@@ -52,6 +55,7 @@ nnpgen monitor --help
 - `geo`: build reusable structure/solvent geometries, including the SiO₂
   nanobubble builder.
 - `train`: prepare fine-tuning inputs and benchmark predictions.
+- `analysis`: extract structural features and compare arbitrary data groups.
 - `monitor`: summarize workflow state or run the optional watchdog.
 
 ## End-to-end dataset workflow
@@ -155,6 +159,37 @@ nnpgen train predict-poscar \
 ```
 
 ## NPY/LMDB dataset workflow
+
+### ABACUS label collection and cross-method comparison
+
+Convert only explicitly converged ABACUS single-point outputs. The converter
+accepts one complete single-point result, converts its declared length unit, and records
+every selected or skipped log; and restores source atom order when an
+`atom-order.tsv` mapping is present next to a case directory.
+
+```bash
+nnpgen dataset abacus-to-dpdata \
+  --input-root runs/deepks \
+  --log-glob '**/OUT.ABACUS/running_scf.log' \
+  --output-root datasets/deepks-npy \
+  --type-map H O \
+  --require-all-converged
+```
+
+Compare two atom-order-compatible NPY datasets. The report keeps the raw total
+energy error, mean-offset-removed and first-frame-relative energy errors, force
+component and vector-norm errors, per-element force errors, and per-frame TSV
+records. Use `--plot` only when Matplotlib is installed.
+
+```bash
+nnpgen dataset compare-labels \
+  --reference-root datasets/cp2k-m062x-npy \
+  --prediction-root datasets/deepks-npy \
+  --reference-name 'CP2K M06-2X' \
+  --prediction-name 'ABACUS DeepKS' \
+  --output-dir reports/deepks-vs-m062x \
+  --plot
+```
 
 The LMDB commands target the DPA4C/DeepMD mixed-system schema and keep the
 source manifest, type map, system order, and frame provenance in metadata.
@@ -289,3 +324,18 @@ New functionality should live under a domain package (`geo`, `md`, `dft`,
 parameters, deterministic summaries, and tests for pure logic. Keep cluster
 integration behind arguments/configuration, use descriptive generic names,
 and do not copy timestamped backups or one-off campaign scripts into `src/`.
+
+## Reusable analysis and force matching
+
+```bash
+nnpgen train paired-benchmark --help
+nnpgen dataset force-records-to-lmdb --help
+nnpgen analysis water-extract --help
+nnpgen analysis water-compare --help
+```
+
+These commands take explicit paths, types, groups and protocols. Model weights,
+teacher identities, job resources and project conclusions stay in the consuming
+project. See the [portable interface guide](docs/portable-analysis.md) for input
+schemas, optional dependencies and migration details. The [silica junction
+API](README_sio2_junction.md) is an optional chemistry-specific geometry helper.

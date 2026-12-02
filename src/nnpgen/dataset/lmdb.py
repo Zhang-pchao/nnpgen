@@ -347,7 +347,9 @@ def validate_lmdb(
                         continue
                     try:
                         frame = _decode_frame(raw_frame, msgpack)
-                        missing = [name for name in FRAME_FIELDS if name not in frame]
+                        force_only = metadata.get("label_policy") == "force-matching"
+                        required = tuple(name for name in FRAME_FIELDS if name != "energies") + ("atom_pref",) if force_only else FRAME_FIELDS
+                        missing = [name for name in required if name not in frame]
                         if missing:
                             errors.append(f"frame {index} missing fields: {missing}")
                             continue
@@ -359,11 +361,20 @@ def validate_lmdb(
                             "energies": (1,),
                             "forces": (natoms, 3),
                         }
+                        if force_only:
+                            expected_shapes.pop("energies")
+                            expected_shapes["atom_pref"] = (natoms, 1)
+                            if "energies" in frame or "virials" in frame:
+                                errors.append(f"frame {index} has forbidden force-only labels")
+                            if np.any(frame["atom_pref"] <= 0):
+                                errors.append(f"frame {index} has nonpositive atom_pref")
                         for name, shape in expected_shapes.items():
                             if tuple(frame[name].shape) != shape:
                                 errors.append(f"frame {index} {name} shape {frame[name].shape} != {shape}")
                             if not np.isfinite(frame[name]).all():
                                 errors.append(f"frame {index} {name} contains NaN/Inf")
+                        if not np.issubdtype(frame["atom_types"].dtype, np.integer):
+                            errors.append(f"frame {index} atom_types must be integer")
                         if frame["atom_types"].size and (
                             int(frame["atom_types"].min()) < 0
                             or int(frame["atom_types"].max()) >= len(type_map)
@@ -371,6 +382,8 @@ def validate_lmdb(
                             errors.append(f"frame {index} atom_types contain an invalid type index")
                         if "virials" in frame and tuple(frame["virials"].shape) != (9,):
                             errors.append(f"frame {index} virials shape is invalid")
+                        if "virials" in frame and not np.isfinite(frame["virials"]).all():
+                            errors.append(f"frame {index} virials contains NaN/Inf")
                         checked += 1
                     except (TypeError, ValueError, KeyError) as exc:
                         errors.append(f"frame {index} decode failed: {exc}")
@@ -498,6 +511,96 @@ def compare_npy_lmdb(
     if output:
         write_json(Path(output), report)
     return report
+
+
+def write_force_lmdb(
+    frames: Iterable[Mapping[str, np.ndarray]],
+    output: Path,
+    type_map: Sequence[str],
+    nframes: int,
+    natoms: int,
+) -> Dict[str, Any]:
+    """Write positive linear atom_pref weights and forces, without energy labels."""
+    if (
+        nframes <= 0
+        or natoms <= 0
+        or not type_map
+        or len(set(type_map)) != len(type_map)
+    ):
+        raise ValueError("nonempty frames, atoms and unique type_map are required")
+    output = Path(output).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    lmdb, msgpack = _dependencies()
+    staging = _atomic_staging_path(output)
+    env = None
+    try:
+        env = lmdb.open(
+            str(staging), map_size=max(64 * 1024**2, nframes * natoms * 128)
+        )
+        count = 0
+        with env.begin(write=True) as txn:
+            counts = None
+            for frame in frames:
+                required = {"atom_types", "coords", "cells", "forces", "atom_pref"}
+                if set(frame) != required:
+                    raise ValueError(
+                        "force-only frames require exactly atom_types, coords, cells, forces, atom_pref"
+                    )
+                types = np.asarray(frame["atom_types"])
+                if not np.issubdtype(types.dtype, np.integer):
+                    raise ValueError("atom_types must be integer")
+                if (
+                    types.shape != (natoms,)
+                    or np.any(types < 0)
+                    or np.any(types >= len(type_map))
+                ):
+                    raise ValueError("atom_types shape or indices are invalid")
+                frame_counts = np.bincount(types, minlength=len(type_map)).tolist()
+                if counts is None:
+                    counts = frame_counts
+                elif counts != frame_counts:
+                    raise ValueError(
+                        "force-matching writer requires a fixed composition"
+                    )
+                txn.put(
+                    _frame_key(count),
+                    msgpack.packb(
+                        {
+                            key: _pack_array(np.asarray(value))
+                            for key, value in frame.items()
+                        },
+                        use_bin_type=True,
+                    ),
+                )
+                count += 1
+            if count != nframes:
+                raise ValueError("frame count differs from declared nframes")
+            metadata = {
+                "schema": SCHEMA,
+                "label_policy": "force-matching",
+                "nframes": count,
+                "frame_idx_fmt": "012d",
+                "type_map": list(type_map),
+                "frame_nlocs": [natoms] * count,
+                "frame_system_ids": [0] * count,
+                "system_paths": ["mapped-force-records"],
+                "system_info": {"natoms": counts, "nframes": count},
+            }
+            txn.put(b"__metadata__", msgpack.packb(metadata, use_bin_type=True))
+        env.sync()
+        env.close()
+        env = None
+        report = validate_lmdb(staging, full=True)
+        if not report["valid"]:
+            raise ValueError("; ".join(report["errors"][:5]))
+        staging.rename(output)
+        report["input"] = str(output)
+        return report
+    except BaseException:
+        if env is not None:
+            env.close()
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
 
 
 def add_convert_arguments(parser: argparse.ArgumentParser) -> None:
