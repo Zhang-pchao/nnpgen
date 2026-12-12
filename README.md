@@ -4,52 +4,62 @@ Prepare structures, check labels, build training data and audit model evaluation
 for neural network potentials. The core CLI works without a GPU, scheduler or
 model checkpoint. Install numerical backends only for the tasks you use.
 
-**[Release 0.4.0](https://github.com/Zhang-pchao/nnpgen/releases/tag/v0.4.0)**
+**[Stable release 0.4.0](https://github.com/Zhang-pchao/nnpgen/releases/tag/v0.4.0)**
+· [Data integrity guide](docs/data-integrity.md)
 · [Upgrade guide](docs/upgrade-0.4.md) · [Analysis and force matching](docs/portable-analysis.md)
 · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 ## Try a complete data workflow
 
-Use a fresh Python 3.9+ environment. The commands below use a POSIX shell and
-install the tagged release directly from GitHub. No source checkout is required.
+This branch contains the **0.5 development build**. Use it for provenance,
+quality checks and verifiable splits. For the previous stable workflow see the
+[0.4.0 instructions](https://github.com/Zhang-pchao/nnpgen/blob/v0.4.0/README.md).
+Use Python 3.9+ and a fresh directory. Pin a tested commit in place of
+`devel` when reproducing a workflow.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install 'nnpgen[lmdb] @ https://github.com/Zhang-pchao/nnpgen/releases/download/v0.4.0/nnpgen-0.4.0-py3-none-any.whl'
+python -m pip install 'nnpgen[lmdb] @ https://github.com/Zhang-pchao/nnpgen/archive/devel.zip'
 nnpgen --version
 nnpgen doctor --require lmdb
 nnpgen demo --output example
 ```
 
 The demo checks two synthetic systems with different local type orders and atom
-counts. It creates NPY inputs, a relocatable TSV, an LMDB database and JSON
-reports. Expect `PASS`, 4 frames checked, 4 compared and zero maximum differences.
+counts. It indexes the inputs, checks quality, partitions by group, verifies
+both sides and compares NPY with LMDB. Expect `PASS`, two frames per side,
+four frames compared and zero maximum differences.
 Omit `--output` for a repeatable temporary check. A saved demo needs a new directory.
 No external calculation runs. A successful comparison establishes data integrity
 for this example only.
 
-Inspect the demo yourself, then substitute your own dataset root. These two
-commands only print their findings.
+Recheck the saved split and compare its test frames against training data.
 
 ```bash
-nnpgen dataset inspect --root example/source
-nnpgen dataset split-train-test --source-root example/source --test-ratio 0.5 --dry-run
+nnpgen dataset verify-partition --index example/index.json --partition example/partition
+nnpgen dataset quality --index example/partition/test-index.json \
+  --against example/partition/train-index.json --fail-on warning
 ```
+
+For your own data, start with `nnpgen dataset provenance --root data --output index.json`.
+Follow the [data integrity guide](docs/data-integrity.md) to annotate trajectories,
+set quality criteria, preview a split and verify its frame mapping. Missing
+source or group information makes a cross-check inconclusive.
 
 ## Choose an installation
 
 From a checkout run `python -m pip install .` for the base CLI. To install a
 capability, use `python -m pip install '.[lmdb]'` or combine extras such as
-`'.[analysis,plot]'`. With the release URL above, change the extra inside
+`'.[analysis,plot]'`. With the development URL above, change the extra inside
 `nnpgen[...]`. For offline installation download the matching wheel, its
 dependencies and `SHA256SUMS` on a compatible system first.
 
 | Task | Extra | First command |
 | --- | --- | --- |
 | Check settings or summarize existing LAMMPS logs | base | `nnpgen train paired-benchmark --help` |
-| Inspect, convert or split DP NPY data | `dataset` | `nnpgen dataset inspect --help` |
+| Index, audit, convert or split DP NPY data | `dataset` | `nnpgen dataset inspect --help` |
 | Convert, validate or compare LMDB | `lmdb` | `nnpgen demo` |
 | Extract water geometry features | `analysis` | `nnpgen analysis water-extract --help` |
 | Generate parity plots | `plot` | `nnpgen train benchmark-plot --help` |
@@ -98,7 +108,8 @@ MD or POSCAR sampling
   -> PBS/Slurm scheduler monitoring
   -> convergence-qualified VASP archive
   -> validated Deep Potential dataset
-  -> split, distillation prediction, and training helpers
+  -> provenance, quality audit, partition and overlap checks
+  -> distillation prediction and training helpers
 ```
 
 Commands remain dry-run or read-only where the underlying operation supports

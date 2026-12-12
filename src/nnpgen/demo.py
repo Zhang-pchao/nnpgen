@@ -9,6 +9,10 @@ from pathlib import Path
 
 from .dataset.manifest import build_manifest_rows, write_manifest
 from .dataset.lmdb import convert_npy_to_lmdb, validate_lmdb, compare_npy_lmdb
+from .dataset.partition import partition
+from .dataset.provenance import build_index, write_sources
+from .dataset.quality import quality_report
+from .dataset.verify_partition import verify_partition
 from .utils import write_new_json
 
 
@@ -29,6 +33,22 @@ def run_demo(root: Path):
         np.save(folder / "force.npy", -coords)
         np.save(folder / "energy.npy", (coords**2).sum(axis=1) / 2)
 
+    write_sources(source / "sources.tsv", (
+        dict(system=name, set="set.000", frame=i, source_id=f"synthetic-{name}", source_frame=i,
+             group=name, metadata={"generator": "nnpgen.demo"})
+        for name in ("first", "second") for i in range(2)
+    ), as_child=False)
+    index = build_index(source, root / "index.json", metadata={"synthetic": True})
+    qa = quality_report(index.path, output=root / "quality.json")
+    split = root / "partition"
+    plan = partition(index.path, split, strategy="group", test_ratio=0.5, dry_run=True)
+    partition(index.path, split, strategy="group", test_ratio=0.5, expect_mapping=plan["mapping_sha256"])
+    verified = verify_partition(index.path, split, expect_mapping=plan["mapping_sha256"])
+    cross = quality_report(split / "test-index.json", against=split / "train-index.json",
+                           output=root / "overlap.json", fail_on="warning")
+    if qa["status"] != "PASS" or cross["status"] != "PASS":
+        raise ValueError("Synthetic quality or overlap checks failed")
+
     rows, report = build_manifest_rows([source], label="synthetic")
     write_new_json(root / "inspection.json", report)
     manifest = root / "systems.tsv"
@@ -42,6 +62,9 @@ def run_demo(root: Path):
         raise ValueError(f"round trip failed: {validation['errors']} {comparison['errors']}")
     return {
         "status": "PASS", "synthetic": True, "systems": report["systems"],
+        "dataset_id": index.dataset_id, "quality": qa["status"], "overlap_check": cross["status"],
+        "partition_verified": verified["verified"], "train_frames": verified["frames_train"],
+        "test_frames": verified["frames_test"],
         "frames": report["frames"], "frames_checked": validation["checked_frames"],
         "frames_compared": comparison["frames_compared"],
         "max_abs_difference": comparison["max_abs_difference"],
@@ -51,7 +74,7 @@ def run_demo(root: Path):
 def main(argv):
     parser = argparse.ArgumentParser(
         prog="nnpgen demo",
-        description="Inspect, convert, validate and compare synthetic data offline. Requires the lmdb extra.",
+        description="Audit, partition and round-trip synthetic data offline. Requires the lmdb extra.",
     )
     parser.add_argument("--output", type=Path, help="Keep all inputs and reports in a new directory.")
     args = parser.parse_args(argv)

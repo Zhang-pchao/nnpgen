@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import math
 import re
 from dataclasses import dataclass, replace
@@ -92,18 +93,22 @@ def _last_cell(lines: Sequence[str]) -> List[List[float]]:
     return candidates[-1]
 
 
-def parse_abacus_log(path: Path, require_converged: bool = True) -> AbacusFrame:
+def parse_abacus_log(
+    path: Path, require_converged: bool = True, *, payload: Optional[bytes] = None,
+) -> AbacusFrame:
     """Parse the final complete energy, coordinate, cell, and force blocks.
 
     ABACUS may write final energy and force blocks after exhausting ``scf_nmax``.
     Those values are rejected by default unless the explicit convergence marker is
-    also present.
+    also present. Pass a byte snapshot to parse exactly the content hashed by the converter.
     """
 
     path = Path(path).expanduser().resolve()
-    if not path.is_file():
-        raise AbacusParseError("missing ABACUS log: {0}".format(path))
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if payload is None:
+        if not path.is_file():
+            raise AbacusParseError("missing ABACUS log: {0}".format(path))
+        payload = path.read_bytes()
+    lines = payload.decode("utf-8", errors="replace").splitlines()
     text = "\n".join(lines)
     atom_counts = re.findall(r"TOTAL ATOM NUMBER\s*=\s*(\d+)", text)
     if not atom_counts:
@@ -162,11 +167,15 @@ def parse_abacus_log(path: Path, require_converged: bool = True) -> AbacusFrame:
     )
 
 
-def read_atom_order(path: Path, natoms: int) -> List[Tuple[int, int, str]]:
+def read_atom_order(
+    path: Path, natoms: int, *, payload: Optional[bytes] = None,
+) -> List[Tuple[int, int, str]]:
     """Read a one-based ``abacus_index -> source_index`` TSV mapping."""
 
     path = Path(path).expanduser().resolve()
-    with path.open("r", encoding="utf-8", newline="") as handle:
+    if payload is None:
+        payload = path.read_bytes()
+    with io.StringIO(payload.decode("utf-8"), newline="") as handle:
         rows = list(csv.DictReader(handle, delimiter="\t"))
     try:
         mapping = [
@@ -187,12 +196,14 @@ def read_atom_order(path: Path, natoms: int) -> List[Tuple[int, int, str]]:
     return mapping
 
 
-def restore_source_order(frame: AbacusFrame, mapping_path: Optional[Path]) -> AbacusFrame:
+def restore_source_order(
+    frame: AbacusFrame, mapping_path: Optional[Path], *, payload: Optional[bytes] = None,
+) -> AbacusFrame:
     """Restore coordinates and forces to a source structure's atom order."""
 
     if mapping_path is None:
         return frame
-    mapping = read_atom_order(mapping_path, frame.natoms)
+    mapping = read_atom_order(mapping_path, frame.natoms, payload=payload)
     coordinates: List[Optional[List[float]]] = [None] * frame.natoms
     forces: List[Optional[List[float]]] = [None] * frame.natoms
     elements: List[Optional[str]] = [None] * frame.natoms
@@ -217,11 +228,15 @@ def restore_source_order(frame: AbacusFrame, mapping_path: Optional[Path]) -> Ab
     )
 
 
-def find_atom_order(log_path: Path, name: str = "atom-order.tsv") -> Optional[Path]:
+def find_atom_order(
+    log_path: Path, name: str = "atom-order.tsv", *, root: Optional[Path] = None,
+) -> Optional[Path]:
     """Find an optional mapping next to the log or up to two parents above it."""
 
     current = Path(log_path).resolve().parent
     for _ in range(3):
+        if root is not None and not current.is_relative_to(root):
+            break
         candidate = current / name
         if candidate.is_file():
             return candidate

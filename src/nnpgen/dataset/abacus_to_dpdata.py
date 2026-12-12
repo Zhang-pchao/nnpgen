@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import shutil
@@ -37,7 +38,13 @@ def convert_abacus_logs(
     type_map: Optional[Sequence[str]] = None,
     require_all_converged: bool = False,
 ) -> Dict[str, object]:
-    """Convert final complete labels and record every selected or skipped log."""
+    """Convert final complete labels and record every selected or skipped log.
+
+    The mapping name is a filename, and automatic search stops at input_root.
+    Supply the common parent as input_root and narrow log_glob to include a
+    mapping stored above the log directory. The optional mapping and selected
+    logs must resolve beneath that common parent for portable verification.
+    """
 
     import numpy as np
 
@@ -47,11 +54,16 @@ def convert_abacus_logs(
         raise ValueError("input root is not a directory: {0}".format(input_root))
     if output_root.exists():
         raise FileExistsError("output root already exists: {0}".format(output_root))
+    if not log_glob or Path(log_glob).is_absolute() or ".." in Path(log_glob).parts:
+        raise ValueError("Use a relative log glob below the input root")
+    if atom_order_name and (Path(atom_order_name).name != atom_order_name or atom_order_name == ".."):
+        raise ValueError("Specify an atom order filename without a directory")
     logs = sorted(path for path in input_root.glob(log_glob) if path.is_file())
     if not logs:
         raise ValueError("no ABACUS logs matched {0!r} below {1}".format(log_glob, input_root))
 
     frames: List[AbacusFrame] = []
+    sources: List[Dict[str, object]] = []
     records: List[Dict[str, object]] = []
     for path in logs:
         record: Dict[str, object] = {
@@ -63,16 +75,37 @@ def convert_abacus_logs(
             "energy_eV": "",
         }
         try:
-            frame = parse_abacus_log(path, require_converged=False)
+            actual = path.resolve()
+            log_rel = actual.relative_to(input_root).as_posix()
+            payload = actual.read_bytes()
+            frame = parse_abacus_log(actual, require_converged=False, payload=payload)
             record["converged"] = frame.converged
             record["energy_eV"] = "{0:.16g}".format(frame.energy_ev)
             if not frame.converged:
                 record["reason"] = "scf_not_converged"
             else:
-                mapping = find_atom_order(path, atom_order_name) if atom_order_name else None
+                log_sha = hashlib.sha256(payload).hexdigest()
+                metadata = {"log": {"path": log_rel, "sha256": log_sha}}
+                mapping = find_atom_order(actual, atom_order_name, root=input_root) if atom_order_name else None
                 if mapping is not None:
-                    frame = restore_source_order(frame, mapping)
-                    record["atom_order"] = str(mapping.relative_to(input_root))
+                    mapping = mapping.resolve()
+                    mapping_rel = mapping.relative_to(input_root).as_posix()
+                    mapping_bytes = mapping.read_bytes()
+                    frame = restore_source_order(frame, mapping, payload=mapping_bytes)
+                    record["atom_order"] = mapping_rel
+                    metadata["atom_order"] = {
+                        "path": mapping_rel,
+                        "sha256": hashlib.sha256(mapping_bytes).hexdigest(),
+                    }
+                sources.append({
+                    "system": ".",
+                    "set": "set.000",
+                    "frame": len(frames),
+                    "source_id": "abacus:" + log_sha,
+                    "source_frame": 0,
+                    "group": "",
+                    "metadata": json.dumps(metadata, sort_keys=True),
+                })
                 frames.append(frame)
                 record["selected"] = True
                 record["reason"] = "selected"
@@ -130,6 +163,11 @@ def convert_abacus_logs(
             "".join("{0}\n".format(value) for value in canonical_type_map), encoding="utf-8"
         )
         _write_tsv(
+            stage / "sources.tsv",
+            sources,
+            ("system", "set", "frame", "source_id", "source_frame", "group", "metadata"),
+        )
+        _write_tsv(
             stage / "source_frames.tsv",
             records,
             ("source_log", "selected", "converged", "reason", "atom_order", "energy_eV"),
@@ -139,6 +177,7 @@ def convert_abacus_logs(
             "input_root": str(input_root),
             "output_root": str(output_root),
             "log_glob": log_glob,
+            "sources": "sources.tsv",
             "logs_found": len(records),
             "frames_selected": len(frames),
             "frames_skipped": len(skipped),
@@ -164,7 +203,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--atom-order-name",
         default="atom-order.tsv",
-        help="Optional mapping filename searched next to each log and in two parent directories; use an empty string to disable.",
+        help="Optional filename searched next to each log and up to two parents within --input-root. "
+             "For a shared mapping, set --input-root to the common parent and narrow --log-glob. "
+             "Use an empty string to disable.",
     )
     parser.add_argument("--type-map", nargs="+", default=None, help="Canonical element names, for example H O.")
     parser.add_argument(

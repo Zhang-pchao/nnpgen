@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
 import json
 import re
 import tempfile
@@ -31,15 +33,26 @@ def _frame_sort_key(frame_dir: Path) -> Tuple[int, int, str]:
     return (_extract_idx(sys_name, "system_"), _extract_idx(frame_name, "frame_"), str(frame_dir))
 
 
-def _parse_poscar(poscar_path: Path) -> Tuple[List[str], List[int]]:
-    lines = poscar_path.read_text().splitlines()
+def _read_input(path: Path, source_root: Path) -> Tuple[bytes, Dict[str, str]]:
+    """Bind the parser and digest to the same bytes, resolving temporary links."""
+    actual = path.resolve()
+    try:
+        relative = actual.relative_to(source_root)
+    except ValueError as exc:
+        raise ValueError("Source is outside --source-root, choose a common source directory") from exc
+    payload = actual.read_bytes()
+    return payload, {"path": relative.as_posix(), "sha256": hashlib.sha256(payload).hexdigest()}
+
+
+def _parse_poscar(payload: bytes) -> Tuple[List[str], List[int]]:
+    lines = payload.decode("utf-8").splitlines()
     if len(lines) < 7:
-        raise ValueError("Invalid POSCAR (too short): {0}".format(poscar_path))
+        raise ValueError("Invalid POSCAR (too short)")
     elements = lines[5].split()
     counts = [int(x) for x in lines[6].split()]
     _check_names(elements)
     if len(elements) != len(counts) or any(n <= 0 for n in counts):
-        raise ValueError("POSCAR element/count mismatch: {0}".format(poscar_path))
+        raise ValueError("POSCAR element/count mismatch")
     return elements, counts
 
 
@@ -125,17 +138,28 @@ def _parse_virial(lines: Sequence[str]) -> List[float]:
     raise ValueError("Cannot parse virial from OUTCAR")
 
 
-def _parse_outcar(outcar_path: Path, natoms: int) -> Tuple[float, List[float], List[float], List[float], List[float]]:
+def _parse_outcar(payload: bytes, natoms: int) -> Tuple[float, List[float], List[float], List[float], List[float], int]:
     import numpy as np
 
-    lines = outcar_path.read_text(errors="ignore").splitlines()
-    energy = _parse_energy(lines)
-    cell = _parse_cell(lines)
+    lines = payload.decode("utf-8", errors="ignore").splitlines()
+    # Do not pair a truncated final force block with a previous step's
+    # electronic energy or stress. A fixed cell can span several steps.
+    blocks = [i for i, line in enumerate(lines) if "TOTAL-FORCE (eV/Angst)" in line]
+    if not blocks:
+        raise ValueError("Cannot find TOTAL-FORCE block")
+    start = blocks[-2] + 1 if len(blocks) > 1 else 0
+    final = blocks[-1]
+    if _find_last_index(lines, "VOLUME and BASIS-vectors are now") > final:
+        raise ValueError("Cell update after final force block without matching forces")
     coords, forces = _parse_coord_force(lines, natoms)
-    virial = _parse_virial(lines)
+    energy = _parse_energy(lines[final + 1:])
+    cell = _parse_cell(lines[:final])
+    virial = _parse_virial(lines[start:final])
     if not all(np.isfinite(a).all() for a in (energy, virial, forces, coords, cell)):
         raise ValueError("Non-finite OUTCAR values")
-    return energy, virial, forces, coords, cell
+    # Single-point files have one force block. Multi-step files use the last block.
+    source_frame = len(blocks) - 1
+    return energy, virial, forces, coords, cell, source_frame
 
 
 def _collect_frame_dirs(
@@ -207,10 +231,14 @@ def _group_dir_name(group_idx_1based: int, elements: List[str], counts: List[int
 
 def _convert_one_group(
     output_dir: Path,
-    frame_dirs: List[Path],
+    selected: List[Tuple[Path, Dict[str, str]]],
     elements: List[str],
     counts: List[int],
     type_order: List[str],
+    *,
+    source_root: Path,
+    system: str,
+    sources: csv.DictWriter,
 ) -> Dict[str, object]:
     import numpy as np
 
@@ -222,9 +250,11 @@ def _convert_one_group(
     all_coord: List[List[float]] = []
     all_box: List[List[float]] = []
 
-    for frame_dir in frame_dirs:
+    for index, (frame_dir, poscar) in enumerate(selected):
         try:
-            e, v, f, c, b = _parse_outcar(frame_dir / "OUTCAR", natoms)
+            payload, outcar = _read_input(frame_dir / "OUTCAR", source_root)
+            e, v, f, c, b, source_frame = _parse_outcar(payload, natoms)
+            del payload
             all_energy.append(e)
             all_virial.append(v)
             all_force.append(f)
@@ -232,6 +262,15 @@ def _convert_one_group(
             all_box.append(b)
         except (OSError, ValueError) as exc:
             raise ValueError(f"{frame_dir}/OUTCAR: {exc}") from exc
+        sources.writerow({
+            "system": system,
+            "set": "set.000",
+            "frame": index,
+            "source_id": "vasp:" + outcar["sha256"],
+            "source_frame": source_frame,
+            "group": "",
+            "metadata": json.dumps({"outcar": outcar, "poscar": poscar}, sort_keys=True),
+        })
 
     output_dir.mkdir(parents=True, exist_ok=True)
     set_dir = output_dir / "set.000"
@@ -262,7 +301,7 @@ def _convert_one_group(
         "natoms": natoms,
         "elements": elements,
         "counts": counts,
-        "frames_selected": len(frame_dirs),
+        "frames_selected": len(selected),
         "frames_converted": len(all_energy),
         "frames_skipped": 0,
         "type_order": type_order,
@@ -280,6 +319,9 @@ def _write_summary(directory, summary):
 def add_vasp_sp2dpdata_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--input-root", required=True, help="Root containing frame directories with POSCAR and OUTCAR")
     parser.add_argument("--output-dir", required=True, help="New or empty output DP dataset directory")
+    parser.add_argument("--source-root", type=Path,
+                        help="Base for resolved source paths in sources.tsv, defaults to --input-root. "
+                             "Use a durable common parent when selecting frames via temporary symlinks.")
     parser.add_argument("--frame-glob", default="system_*/frame_*",
                         help="Relative directory glob. Use . for the root itself (default: system_*/frame_*)")
     parser.add_argument(
@@ -294,8 +336,11 @@ def add_vasp_sp2dpdata_arguments(parser: argparse.ArgumentParser) -> None:
 def run_vasp_sp2dpdata(args: argparse.Namespace) -> Dict[str, object]:
     input_root = Path(args.input_root).expanduser()
     output_dir = Path(args.output_dir).expanduser()
+    source_root = Path(getattr(args, "source_root", None) or input_root).expanduser().resolve()
     if not input_root.is_dir():
         raise ValueError(f"input-root does not exist: {input_root}")
+    if not source_root.is_dir():
+        raise ValueError(f"Source directory does not exist: {source_root}")
     if output_dir.is_symlink() or (output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir()))):
         raise FileExistsError(f"Choose a new or empty output directory: {output_dir}")
 
@@ -310,12 +355,13 @@ def run_vasp_sp2dpdata(args: argparse.Namespace) -> Dict[str, object]:
     names = {}
     for frame in frames:
         try:
-            elements, counts = _parse_poscar(frame / "POSCAR")
+            payload, poscar = _read_input(frame / "POSCAR", source_root)
+            elements, counts = _parse_poscar(payload)
         except (OSError, ValueError) as exc:
             raise ValueError(f"{frame}/POSCAR: {exc}") from exc
         for element in elements:
             names.setdefault(element, None)
-        grouped.setdefault((tuple(elements), tuple(counts)), []).append(frame)
+        grouped.setdefault((tuple(elements), tuple(counts)), []).append((frame, poscar))
 
     order = getattr(args, "type_order", None)
     type_order = list(names) if order is None else [name.strip() for name in order.split(",")]
@@ -329,16 +375,26 @@ def run_vasp_sp2dpdata(args: argparse.Namespace) -> Dict[str, object]:
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output_dir.parent, prefix=".nnpgen-convert-") as temp:
         stage = Path(temp) / "dataset"
-        for idx, ((elements, counts), selected) in enumerate(items, start=1):
-            relative = "." if len(items) == 1 else _group_dir_name(idx, list(elements), list(counts))
-            group = _convert_one_group(stage / relative, selected, list(elements), list(counts), type_order)
-            group["output_dir"] = str(output_dir / relative)
-            if len(items) > 1:
-                _write_summary(stage / relative, group)
-            summaries.append(group)
+        stage.mkdir()
+        with (stage / "sources.tsv").open("x", encoding="utf-8", newline="") as handle:
+            columns = ("system", "set", "frame", "source_id", "source_frame", "group", "metadata")
+            sources = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", lineterminator="\n")
+            sources.writeheader()
+            for idx, ((elements, counts), selected) in enumerate(items, start=1):
+                relative = "." if len(items) == 1 else _group_dir_name(idx, list(elements), list(counts))
+                group = _convert_one_group(
+                    stage / relative, selected, list(elements), list(counts), type_order,
+                    source_root=source_root, system=relative, sources=sources,
+                )
+                group["output_dir"] = str(output_dir / relative)
+                if len(items) > 1:
+                    _write_summary(stage / relative, group)
+                summaries.append(group)
 
         summary = {
             "input_root": str(input_root),
+            "source_root": str(source_root),
+            "sources": "sources.tsv",
             "output_dir": str(output_dir),
             "groups": summaries,
             "group_count": len(summaries),

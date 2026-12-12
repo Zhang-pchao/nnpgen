@@ -38,6 +38,11 @@ def main(mode):
             result = json.loads(cli("demo", "--output", str(directory)).stdout)
             assert result["status"] == "PASS" and result["frames_compared"] == 4
             moved = directory.rename(directory.with_name("moved"))
+            assert result["quality"] == result["overlap_check"] == "PASS"
+            assert result["train_frames"] == result["test_frames"] == 2
+            report = json.loads(cli("dataset", "verify-partition", "--index", str(moved / "index.json"),
+                                    "--partition", str(moved / "partition")).stdout)
+            assert report["verified"] and report["dataset_id"] == result["dataset_id"]
             result = json.loads(cli("dataset", "compare-npy-lmdb", "--manifest", str(moved / "systems.tsv"),
                                     "--lmdb", str(moved / "data.lmdb")).stdout)
             assert result["valid"] and not any(result["max_abs_difference"].values())

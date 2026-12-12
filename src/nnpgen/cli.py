@@ -152,6 +152,31 @@ COMMANDS: Dict[str, Dict[str, CommandSpec]] = {
         ),
     },
     "dataset": {
+        "provenance": CommandSpec(
+            "Index DP NPY inputs, frame identities and source records.",
+            add_args="nnpgen.dataset.provenance:add_arguments",
+            runner="nnpgen.dataset.provenance:run",
+        ),
+        "verify-provenance": CommandSpec(
+            "Recheck a frame index and optionally its original calculation files.",
+            add_args="nnpgen.dataset.provenance:add_verify_arguments",
+            runner="nnpgen.dataset.provenance:run_verify",
+        ),
+        "quality": CommandSpec(
+            "Audit labels, geometry, duplicates and cross-dataset leakage.",
+            add_args="nnpgen.dataset.quality:add_arguments",
+            runner="nnpgen.dataset.quality:run",
+        ),
+        "partition": CommandSpec(
+            "Split an indexed dataset by system, group, source block or frame.",
+            add_args="nnpgen.dataset.partition:add_arguments",
+            runner="nnpgen.dataset.partition:run",
+        ),
+        "verify-partition": CommandSpec(
+            "Recompute the split and check the published data against the parent.",
+            add_args="nnpgen.dataset.verify_partition:add_arguments",
+            runner="nnpgen.dataset.verify_partition:run",
+        ),
         "force-records-to-lmdb": CommandSpec("Convert checksummed force-only NPZ records to LMDB.", module="nnpgen.dataset.force_records"),
         "dpdata-to-extxyz": CommandSpec("Convert DP data to Extended XYZ.", module="nnpgen.dataset.dpdata_to_extxyz"),
         "vasp-to-dpdata": CommandSpec("Convert VASP OUTCAR/POSCAR outputs to DP data.", module="nnpgen.dataset.vasp_sp2dpdata"),
@@ -264,6 +289,7 @@ def _top_help() -> str:
         "  nnpgen demo [--output DIR]        Verify a synthetic NPY/LMDB round trip",
         "  nnpgen config show                Show effective project settings",
         "  nnpgen dataset inspect --help     Check your own data before conversion",
+        "  nnpgen dataset provenance --help  Track labeled frames for QA and splitting",
         "",
         "Use 'nnpgen <domain> --help' for domain commands.",
         "Use 'nnpgen --debug ...' for full error tracebacks.",

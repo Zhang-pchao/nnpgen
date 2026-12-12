@@ -923,6 +923,7 @@ def run_convert_dataset(args: argparse.Namespace) -> Path:
             _scp_to_remote(converter, args.host_15, script)
             command = shlex.join([
                 interpreter, script, "--input-root", conv_dir, "--frame-glob", "frame_*",
+                "--source-root", str(run_root),
                 "--output-dir", out_unit_dir, "--type-order", ",".join(_build_typemap(first["elements_order"])),
             ])
             result = json.loads(_ssh(args.host_15, command))

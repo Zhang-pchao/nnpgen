@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased (0.5 development)
+
+See the [data integrity guide](docs/data-integrity.md) for a reproducible example.
+
+- Index periodic fixed-type DP NPY inputs with per-file and per-frame hashes.
+  Verify raw calculations, look up frame origins and export editable source tables.
+- Record the selected VASP and ABACUS inputs in `sources.tsv`. Require a final
+  VASP energy and stress associated with the chosen force block. Restrict ABACUS
+  mapping discovery to the declared input tree.
+- Audit composition statistics, cells, duplicate structures, conflicting labels,
+  optional force and distance thresholds, and cross-dataset overlap.
+- Add system, group, source, block and random partitions with common duplicate
+  constraints, deterministic previews, reversible mappings and independent
+  verification. Retain the existing `split-train-test` command.
+- Extend the offline demo and clean-wheel checks through partition verification.
+
 ## 0.4.0 — 2026-12-12
 
 Read the [upgrade guide](docs/upgrade-0.4.md) before changing an existing workflow.
