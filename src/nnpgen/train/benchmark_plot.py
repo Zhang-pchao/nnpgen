@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import TYPE_CHECKING, Dict, Tuple
 
-import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+if TYPE_CHECKING:
+    import numpy as np
 
 
 def _now() -> str:
@@ -16,13 +16,18 @@ def _now() -> str:
 
 
 def _rmse_mae(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
+    import numpy as np
+
     d = y - x
     rmse = float(np.sqrt(np.mean(d * d)))
     mae = float(np.mean(np.abs(d)))
     return rmse, mae
 
 
-def _parity_hexbin(ax, x: np.ndarray, y: np.ndarray, title: str, xlabel: str, ylabel: str, note: str = "", max_points: int = 300000) -> Dict[str, float]:
+def _parity_hexbin(ax, x: np.ndarray, y: np.ndarray, title: str, xlabel: str, ylabel: str, *, max_points: int, seed: int) -> Dict[str, float]:
+    import numpy as np
+    import matplotlib.pyplot as plt
+
     if x.size == 0 or y.size == 0:
         raise ValueError("empty parity data for {0}".format(title))
 
@@ -32,7 +37,7 @@ def _parity_hexbin(ax, x: np.ndarray, y: np.ndarray, title: str, xlabel: str, yl
     x_plot = x
     y_plot = y
     if x.size > max_points:
-        rng = np.random.default_rng(2026)
+        rng = np.random.default_rng(seed)
         idx = rng.choice(x.size, size=max_points, replace=False)
         x_plot = x[idx]
         y_plot = y[idx]
@@ -52,12 +57,10 @@ def _parity_hexbin(ax, x: np.ndarray, y: np.ndarray, title: str, xlabel: str, yl
     ax.set_ylabel(ylabel, fontsize=11)
 
     cb = plt.colorbar(hb, ax=ax, pad=0.01)
-    cb.set_label("log10(count)", fontsize=9)
+    cb.set_label("Count (log scale)", fontsize=9)
 
     rmse, mae = _rmse_mae(x, y)
     text = "RMSE={0:.6g}\nMAE={1:.6g}".format(rmse, mae)
-    if note:
-        text += "\n" + note
     ax.text(
         0.98,
         0.02,
@@ -77,13 +80,17 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output-dir", required=True, help="Output directory for plots")
     parser.add_argument("--model-label", default="Model", help="Model name used in titles and prediction-axis labels")
     parser.add_argument("--reference-label", default="Reference", help="Reference-data name used on the x axes")
+    parser.add_argument("--seed", type=int, default=0, help="Seed for display subsampling only.")
+    parser.add_argument("--max-points", type=int, default=300000, help="Display limit per panel. Metrics use all values.")
     parser.add_argument("--output-prefix", default="parity_density", help="Filename prefix for PNG, PDF, and summary outputs")
 
 
 def run(args: argparse.Namespace) -> Dict[str, object]:
+    import numpy as np
+    import matplotlib.pyplot as plt
+
     arrays_path = Path(args.arrays)
     output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
     model_label = str(args.model_label).strip() or "Model"
     reference_label = str(args.reference_label).strip() or "Reference"
     output_prefix = str(args.output_prefix).strip()
@@ -93,20 +100,43 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
     if not arrays_path.is_file():
         raise ValueError("arrays file not found: {0}".format(arrays_path))
 
-    z = np.load(str(arrays_path))
-    energy_true = np.array(z["energy_true"], dtype=float).reshape(-1)
-    energy_pred = np.array(z["energy_pred"], dtype=float).reshape(-1)
-    natoms = np.array(z["natoms"], dtype=float).reshape(-1)
-    force_true = np.array(z["force_true"], dtype=float).reshape(-1)
-    force_pred = np.array(z["force_pred"], dtype=float).reshape(-1)
-    virial_true = np.array(z["virial_true"], dtype=float).reshape(-1) if "virial_true" in z.files else np.array([], dtype=float)
-    virial_pred = np.array(z["virial_pred"], dtype=float).reshape(-1) if "virial_pred" in z.files else np.array([], dtype=float)
+    seed = getattr(args, "seed", 0)
+    max_points = getattr(args, "max_points", 300000)
+    if seed < 0 or max_points < 1:
+        raise ValueError("seed must be nonnegative and max-points must be positive")
+    for suffix in ("png", "pdf", "json"):
+        target = output_dir / f"{output_prefix}.{suffix}"
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(f"choose a new output-prefix or output-dir: {target}")
+
+    with np.load(arrays_path, allow_pickle=False) as z:
+        required = {"energy_true", "energy_pred", "force_true", "force_pred", "natoms"}
+        if not required.issubset(z.files):
+            raise ValueError(f"missing benchmark arrays: {sorted(required.difference(z.files))}")
+        energy_true = np.array(z["energy_true"], dtype=float).reshape(-1)
+        energy_pred = np.array(z["energy_pred"], dtype=float).reshape(-1)
+        natoms = np.array(z["natoms"], dtype=float).reshape(-1)
+        force_true = np.array(z["force_true"], dtype=float).reshape(-1)
+        force_pred = np.array(z["force_pred"], dtype=float).reshape(-1)
+        virial_true = np.array(z["virial_true"], dtype=float).reshape(-1) if "virial_true" in z.files else np.array([], dtype=float)
+        virial_pred = np.array(z["virial_pred"], dtype=float).reshape(-1) if "virial_pred" in z.files else np.array([], dtype=float)
 
     if energy_true.size == 0:
         raise ValueError("energy arrays are empty")
     if natoms.size != energy_true.size:
         raise ValueError("natoms size mismatch with energy arrays")
 
+    if np.any(natoms <= 0) or np.any(natoms != np.floor(natoms)):
+        raise ValueError("natoms must contain positive integers")
+    for name, reference, prediction in (
+        ("energy", energy_true, energy_pred), ("force", force_true, force_pred),
+        ("virial", virial_true, virial_pred),
+    ):
+        if reference.size != prediction.size or not np.isfinite(reference).all() or not np.isfinite(prediction).all():
+            raise ValueError(f"non-finite or mismatched {name} arrays")
+    if force_true.size != 3 * int(natoms.sum()) or virial_true.size % 9:
+        raise ValueError("inconsistent force or virial component counts")
+    output_dir.mkdir(parents=True, exist_ok=True)
     e_true_pa = energy_true / natoms
     e_pred_pa = energy_pred / natoms
 
@@ -128,6 +158,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
         "Energy Parity",
         f"{reference_label} Energy (eV/atom)",
         f"{model_label} Energy (eV/atom)",
+        seed=seed, max_points=max_points,
     )
     k += 1
 
@@ -138,6 +169,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
         "Force Parity",
         f"{reference_label} Force (eV/Ang)",
         f"{model_label} Force (eV/Ang)",
+        seed=seed, max_points=max_points,
     )
     k += 1
 
@@ -149,6 +181,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
             "Virial Parity",
             f"{reference_label} Virial",
             f"{model_label} Virial",
+            seed=seed, max_points=max_points,
         )
 
     fig.suptitle(f"{model_label} vs {reference_label} Parity", fontsize=14)
@@ -162,6 +195,8 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
 
     summary = {
         "created_at": _now(),
+        "seed": seed,
+        "max_points": max_points,
         "arrays": str(arrays_path),
         "output_dir": str(output_dir),
         "plot_png": str(png_path),

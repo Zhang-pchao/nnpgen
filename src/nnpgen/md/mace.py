@@ -90,6 +90,15 @@ def run_md(args: argparse.Namespace) -> None:
     final_poscar = Path(args.final_poscar).resolve()
     model_path = Path(args.model_path).resolve()
 
+    outputs = {output_xyz, final_xyz, final_poscar}
+    if len(outputs) != 3 or outputs.intersection({input_path, model_path}):
+        raise ValueError("MD output paths must be distinct from each other, the input and the model")
+    for raw in (args.output_xyz, args.final_xyz, args.final_poscar):
+        if Path(raw).exists() or Path(raw).is_symlink():
+            raise FileExistsError(f"choose a new MD output path: {raw}")
+    if not model_path.is_file():
+        raise FileNotFoundError(f"Model not found: {model_path}")
+
     output_xyz.parent.mkdir(parents=True, exist_ok=True)
     final_xyz.parent.mkdir(parents=True, exist_ok=True)
     final_poscar.parent.mkdir(parents=True, exist_ok=True)
@@ -113,10 +122,8 @@ def run_md(args: argparse.Namespace) -> None:
         timestep=args.timestep_fs * units.fs,
         temperature_K=args.temperature,
         friction=args.friction / units.fs,
+        rng=rng,
     )
-
-    if output_xyz.exists():
-        output_xyz.unlink()
 
     wrote_any = {"value": False}
 

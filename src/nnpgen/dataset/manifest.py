@@ -5,10 +5,9 @@ from __future__ import annotations
 import csv
 import hashlib
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Sequence, Tuple
-
-import numpy as np
 
 
 REQUIRED_ARRAYS = ("coord", "box", "energy", "force")
@@ -25,20 +24,31 @@ MANIFEST_FIELDS = (
     "type_map",
     "type_map_sha256",
     "relative_path",
+    "type_sha256",
 )
 
 
 def _read_type_metadata(group: Path) -> Dict[str, Any]:
+    import numpy as np
+
     type_path = group / "type.raw"
     type_map_path = group / "type_map.raw"
     if not type_path.is_file() or not type_map_path.is_file():
         raise ValueError(f"missing type.raw or type_map.raw: {group}")
 
-    type_map = [line.strip() for line in type_map_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    map_bytes = type_map_path.read_bytes()
+    type_bytes = type_path.read_bytes()
+    type_map = map_bytes.decode("utf-8").split()
     if not type_map or len(type_map) != len(set(type_map)):
         raise ValueError(f"type_map.raw must contain unique non-empty names: {group}")
-    types = np.loadtxt(str(type_path), dtype=np.int64, ndmin=1).reshape(-1)
-    if types.size and (int(types.min()) < 0 or int(types.max()) >= len(type_map)):
+    tokens = type_bytes.decode("utf-8").split()
+    if not tokens or not all(token.isascii() and token.isdigit() for token in tokens):
+        raise ValueError(f"type.raw requires nonnegative integer indices: {group}")
+    try:
+        types = np.asarray(tokens, dtype=np.int64)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid type.raw indices: {group}") from exc
+    if int(types.min()) < 0 or int(types.max()) >= len(type_map):
         raise ValueError(f"type.raw index out of bounds: {group}")
 
     counts = np.bincount(types, minlength=len(type_map)).astype(int).tolist()
@@ -49,29 +59,32 @@ def _read_type_metadata(group: Path) -> Dict[str, Any]:
         "natoms": int(types.size),
         "elements": [name for name, _ in present],
         "counts": [count for _, count in present],
-        "type_map_sha256": hashlib.sha256(type_map_path.read_bytes()).hexdigest(),
+        "type_sha256": hashlib.sha256(type_bytes).hexdigest(),
+        "type_map_sha256": hashlib.sha256(map_bytes).hexdigest(),
     }
 
 
 def discover_groups(roots: Sequence[Path]) -> List[Path]:
     """Find DPData group roots below one or more explicit roots."""
 
-    groups: Dict[str, Path] = {}
+    groups = set()
     for raw_root in roots:
         root = Path(raw_root).expanduser().resolve()
         if not root.is_dir():
             raise ValueError(f"dataset root not found: {root}")
-        candidates = [root] if (root / "type.raw").is_file() else [p.parent for p in root.rglob("type.raw")]
-        for group in candidates:
-            group = group.resolve()
-            if not (group / "type_map.raw").is_file():
-                continue
-            if any((set_dir / "coord.npy").is_file() for set_dir in group.glob("set.*") if set_dir.is_dir()):
-                groups[str(group)] = group
-    return sorted(groups.values(), key=lambda path: str(path))
+        # Incomplete groups also need inspection, even next to a valid system.
+        candidates = {p.parent for p in root.rglob("set.*") if p.is_dir()}
+        candidates.update(p.parent for p in root.rglob("type.raw"))
+        candidates.update(p.parent for p in root.rglob("type_map.raw"))
+        if not candidates:
+            raise ValueError(f"no DP NPY systems found under {root}")
+        groups.update(p.resolve() for p in candidates)
+    return sorted(groups, key=str)
 
 
 def _validate_set_arrays(set_dir: Path, natoms: int) -> Dict[str, Any]:
+    import numpy as np
+
     arrays: Dict[str, Any] = {}
     for name in REQUIRED_ARRAYS:
         path = set_dir / f"{name}.npy"
@@ -79,36 +92,48 @@ def _validate_set_arrays(set_dir: Path, natoms: int) -> Dict[str, Any]:
             raise ValueError(f"missing {name}.npy: {set_dir}")
         arrays[name] = np.load(str(path), mmap_mode="r")
 
+    if any(not isinstance(array, np.ndarray) or not array.ndim for array in arrays.values()):
+        raise ValueError(f"scalar NPY array has no frame dimension: {set_dir}")
     frames = int(arrays["energy"].shape[0])
     if frames <= 0:
         raise ValueError(f"empty set: {set_dir}")
     if any(int(array.shape[0]) != frames for array in arrays.values()):
         raise ValueError(f"inconsistent frame count: {set_dir}")
-    if int(np.prod(arrays["coord"].shape[1:])) != natoms * 3:
+    if arrays["coord"].shape[1:] not in ((natoms * 3,), (natoms, 3)):
         raise ValueError(f"coord/type mismatch: {set_dir}")
     if arrays["force"].shape != arrays["coord"].shape:
         raise ValueError(f"force/coord mismatch: {set_dir}")
-    if int(np.prod(arrays["box"].shape[1:])) != 9:
+    if arrays["box"].shape[1:] not in ((9,), (3, 3)):
         raise ValueError(f"invalid box shape: {set_dir}")
-    if int(np.prod(arrays["energy"].shape[1:])) != 1:
+    if arrays["energy"].shape[1:] not in ((), (1,)):
         raise ValueError(f"invalid energy shape: {set_dir}")
 
     virial_path = set_dir / "virial.npy"
     virial = None
+    if virial_path.is_symlink() and not virial_path.is_file():
+        raise ValueError(f"broken virial link: {virial_path}")
     if virial_path.is_file():
         virial = np.load(str(virial_path), mmap_mode="r")
-        if int(virial.shape[0]) != frames or int(np.prod(virial.shape[1:])) != 9:
+        if not isinstance(virial, np.ndarray) or virial.shape not in ((frames, 9), (frames, 3, 3)):
             raise ValueError(f"invalid virial shape: {set_dir}")
         arrays["virial"] = virial
 
-    nonfinite = {
-        name: int(np.count_nonzero(~np.isfinite(array)))
-        for name, array in arrays.items()
-    }
+    nonfinite = {}
+    for name, array in arrays.items():
+        if array.dtype.kind not in "iuf":
+            raise ValueError(f"{name}.npy must contain real numbers: {set_dir}")
+        # Bound temporary memory even for multi-GB memory-mapped sets.
+        step = max(1, (1 << 20) // (array.size // frames))
+        count = sum(int(np.count_nonzero(~np.isfinite(array[i:i + step])))
+                    for i in range(0, frames, step))
+        if count:
+            raise ValueError(f"{name}.npy contains {count} NaN/Inf values: {set_dir}")
+        nonfinite[name] = count
     return {
         "path": str(set_dir.resolve()),
         "name": set_dir.name,
         "frames": frames,
+        "extra_arrays": sorted(p.name for p in set_dir.glob("*.npy") if p.stem not in arrays),
         "shapes": {name: list(array.shape) for name, array in arrays.items()},
         "dtypes": {name: str(array.dtype) for name, array in arrays.items()},
         "bytes": int(sum((set_dir / f"{name}.npy").stat().st_size for name in arrays if (set_dir / f"{name}.npy").is_file())),
@@ -140,6 +165,7 @@ def inspect_group(group: Path) -> Dict[str, Any]:
         "elements": type_info["elements"],
         "counts": type_info["counts"],
         "type_map": type_info["type_map"],
+        "type_sha256": type_info["type_sha256"],
         "type_map_sha256": type_info["type_map_sha256"],
         "sets": sets,
         "set_count": len(sets),
@@ -152,10 +178,16 @@ def inspect_group(group: Path) -> Dict[str, Any]:
 def inspect_roots(roots: Sequence[Path]) -> Dict[str, Any]:
     groups: List[Dict[str, Any]] = []
     errors: List[str] = []
-    for group in discover_groups(roots):
+    candidates = set()
+    for root in roots:
+        try:
+            candidates.update(discover_groups([root]))
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
+    for group in sorted(candidates, key=str):
         try:
             groups.append(inspect_group(group))
-        except (OSError, TypeError, ValueError) as exc:
+        except (OSError, TypeError, ValueError, EOFError, OverflowError) as exc:
             errors.append(f"{group}: {exc}")
 
     return _summarize_groups(roots, groups, errors)
@@ -190,12 +222,18 @@ def build_manifest_rows(
     """Build conversion rows and the associated inspection report."""
 
     report = inspect_roots(roots)
+    return manifest_rows(report, block, label), report
+
+
+def manifest_rows(report: Mapping[str, Any], block: str = "", label: str = "") -> List[Dict[str, str]]:
+    """Use a single snapshot for both the report and its conversion rows."""
+    roots = [Path(root) for root in report["roots"]]
     if not report["valid"]:
         raise ValueError("dataset inspection failed: " + "; ".join(report["errors"]))
     rows: List[Dict[str, str]] = []
     for index, group in enumerate(report["groups"]):
         root = next(
-            (Path(raw_root).expanduser().resolve() for raw_root in roots if Path(group["system_path"]).is_relative_to(Path(raw_root).expanduser().resolve())),
+            (root for root in roots if Path(group["system_path"]).is_relative_to(root)),
             Path(group["system_path"]).parent,
         )
         rows.append(
@@ -209,11 +247,12 @@ def build_manifest_rows(
                 "elements": json_list(group["elements"]),
                 "counts": json_list(group["counts"]),
                 "type_map": json_list(group["type_map"]),
+                "type_sha256": group["type_sha256"],
                 "type_map_sha256": str(group["type_map_sha256"]),
                 "relative_path": str(group["relative_path"]),
             }
         )
-    return rows, report
+    return rows
 
 
 def json_list(values: Iterable[Any]) -> str:
@@ -222,20 +261,22 @@ def json_list(values: Iterable[Any]) -> str:
     return json.dumps(list(values), ensure_ascii=False, separators=(",", ":"))
 
 
-def write_manifest(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
-    path = Path(path).expanduser().resolve()
+def write_manifest(path: Path, rows: Sequence[Mapping[str, Any]], *, relative_paths: bool = False) -> None:
+    path = Path(path).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    try:
-        with temporary.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(MANIFEST_FIELDS), delimiter="\t", extrasaction="ignore")
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", newline="", delete=False) as tmp:
+        try:
+            writer = csv.DictWriter(tmp, fieldnames=list(MANIFEST_FIELDS), delimiter="\t", extrasaction="ignore")
             writer.writeheader()
             for row in rows:
-                writer.writerow({field: row.get(field, "") for field in MANIFEST_FIELDS})
-        os.replace(temporary, path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
+                fields = {field: row.get(field, "") for field in MANIFEST_FIELDS}
+                if relative_paths:
+                    fields["system_path"] = os.path.relpath(fields["system_path"], path.parent.resolve())
+                writer.writerow(fields)
+            tmp.close()
+            os.link(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
 
 
 def read_manifest(path: Path) -> List[Dict[str, str]]:
@@ -248,14 +289,16 @@ def read_manifest(path: Path) -> List[Dict[str, str]]:
         raise ValueError(f"manifest is empty: {path}")
     try:
         indices = [int(row.get("index", "")) for row in rows]
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         raise ValueError(f"manifest index is not an integer: {path}") from exc
     if indices != list(range(len(rows))):
         raise ValueError("manifest indices must be contiguous from zero")
 
     seen = set()
     for row in rows:
-        raw_system = str(row.get("system_path", "")).strip()
+        if None in row or any(value is None for value in row.values()):
+            raise ValueError(f"manifest column count mismatch at index {row['index']}")
+        raw_system = row.get("system_path", "").strip()
         if not raw_system:
             raise ValueError("manifest row is missing system_path")
         system = Path(raw_system)

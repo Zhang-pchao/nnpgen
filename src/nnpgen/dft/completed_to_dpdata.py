@@ -11,11 +11,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List
 
-from ..config import DEFAULT_REMOTE_HOST, PROJECT_ROOT, VASP15_RUN_ROOT
+from ..config import DEFAULT_REMOTE_HOST, PROJECT_ROOT, RUN_ROOT, VASP15_RUN_ROOT
 
 
-DEFAULT_CONTROLLER_RUN_ROOT_11 = str(PROJECT_ROOT / "run")
-DEFAULT_OUTPUT_ROOT_15 = str(VASP15_RUN_ROOT / "step3_smoke_seq_dp")
+DEFAULT_CONTROLLER_RUN_ROOT_11 = str(RUN_ROOT)
+DEFAULT_OUTPUT_ROOT_15 = str(VASP15_RUN_ROOT / "dpdata")
 DEFAULT_REMOTE_ENV_CMD = ""
 
 
@@ -96,22 +96,22 @@ def _load_stage2_states(controller_run_root_11: Path) -> List[Dict[str, object]]
 
 
 def add_stage2_completed_to_dpdata_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--host-15", default=DEFAULT_REMOTE_HOST)
-    parser.add_argument("--controller-run-root-11", default=DEFAULT_CONTROLLER_RUN_ROOT_11)
-    parser.add_argument("--output-root-15", default=DEFAULT_OUTPUT_ROOT_15)
+    parser.add_argument("--remote-host", "--host-15", dest="host_15", default=DEFAULT_REMOTE_HOST)
+    parser.add_argument("--controller-run-root", "--controller-run-root-11", dest="controller_run_root_11", default=DEFAULT_CONTROLLER_RUN_ROOT_11)
+    parser.add_argument("--output-root", "--output-root-15", dest="output_root_15", default=DEFAULT_OUTPUT_ROOT_15)
     parser.add_argument("--remote-env-cmd", default=DEFAULT_REMOTE_ENV_CMD)
     parser.add_argument(
         "--converter-local",
-        default=str(PROJECT_ROOT / "nnpgen" / "vasp_sp2dpdata.py"),
-        help="Path on server11 to the converter script that will be copied to server15",
+        default=str(Path(__file__).resolve().parents[1] / "dataset" / "vasp_sp2dpdata.py"),
+        help="Local converter script to copy to the remote target",
     )
     parser.add_argument("--max-frames-per-stage2", type=int, default=0, help="0 means all frames")
     parser.add_argument("--limit-stage2", type=int, default=0, help="0 means no limit")
     parser.add_argument("--include-regex", default="", help="Only include stage2 names matching this regex")
-    parser.add_argument("--exclude-regex", default=r"(_old|_dual)", help="Exclude stage2 names matching this regex")
+    parser.add_argument("--exclude-regex", default="", help="Exclude stage2 names matching this regex")
     parser.add_argument("--skip-existing", action="store_true", help="Skip if output dir already has set.000/coord.npy")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--summary-path", default="", help="Optional JSON summary path on server11")
+    parser.add_argument("--summary-path", default="", help="Optional local JSON summary path")
 
 
 def run_stage2_completed_to_dpdata(args: argparse.Namespace) -> Dict[str, object]:
@@ -150,7 +150,11 @@ def run_stage2_completed_to_dpdata(args: argparse.Namespace) -> Dict[str, object
 
     results: List[Dict[str, object]] = []
 
+    if not str(args.output_root_15).strip() or Path(args.output_root_15) in {Path("/"), Path(".")}:
+        raise ValueError("Specify a dedicated remote output directory")
     if selected and not args.dry_run:
+        if not args.host_15:
+            raise ValueError("A remote host is required for conversion")
         _ssh(args.host_15, "mkdir -p {0}".format(shlex.quote(remote_tool_dir)))
         _scp_to_remote(converter_local, args.host_15, remote_tool_path)
 
@@ -167,7 +171,7 @@ def run_stage2_completed_to_dpdata(args: argparse.Namespace) -> Dict[str, object
             "counts": row.get("counts", {}),
         }
 
-        if args.skip_existing and _remote_exists(args.host_15, out_dir + "/set.000/coord.npy"):
+        if args.skip_existing and not args.dry_run and _remote_exists(args.host_15, out_dir + "/set.000/coord.npy"):
             record["status"] = "skipped_existing"
             results.append(record)
             continue
@@ -180,7 +184,7 @@ def run_stage2_completed_to_dpdata(args: argparse.Namespace) -> Dict[str, object
         if int(args.max_frames_per_stage2) > 0:
             cmd += " --max-frames {0}".format(int(args.max_frames_per_stage2))
 
-        wrapped = "set -euo pipefail; mkdir -p {outroot}; rm -rf {outdir}; {env}; {cmd}".format(
+        wrapped = "set -euo pipefail\nmkdir -p -- {outroot}\n{env}\nmkdir -- {outdir}\n{cmd}".format(
             outroot=shlex.quote(args.output_root_15),
             outdir=shlex.quote(out_dir),
             env=args.remote_env_cmd,
@@ -208,7 +212,7 @@ def run_stage2_completed_to_dpdata(args: argparse.Namespace) -> Dict[str, object
                     pass
             record["frames"] = _safe_int(js.get("frames_converted", 0))
             record["group_count"] = _safe_int(js.get("group_count", 1))
-            record["status"] = "converted"
+            record["status"] = "converted" if record["frames"] > 0 else "failed"
         except subprocess.CalledProcessError as exc:
             record["status"] = "failed"
             record["error"] = exc.stderr[-2000:] if exc.stderr else ""
@@ -237,6 +241,8 @@ def run_stage2_completed_to_dpdata(args: argparse.Namespace) -> Dict[str, object
 
     print(json.dumps(summary, indent=2, sort_keys=True))
     print("[Saved] {0}".format(out_path))
+    if summary["failed"]:
+        raise RuntimeError(f"{summary['failed']} conversions failed, see {out_path}")
     return summary
 
 

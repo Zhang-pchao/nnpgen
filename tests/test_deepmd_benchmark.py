@@ -179,3 +179,52 @@ def test_benchmark_writes_streaming_system_and_family_reports(tmp_path, monkeypa
     assert (output / "per_system.csv").read_text().count("\n") == 3
     assert (output / "per_family.csv").read_text().count("\n") == 3
     assert not (output / "benchmark_arrays.npz").exists()
+
+
+def test_rejected_batches_do_not_leak_into_plots(tmp_path, monkeypatch):
+    from nnpgen.train.benchmark_plot import main as plot
+    import json
+    import pytest
+
+    for name, frames in (("first", 3), ("second", 2)):
+        system = tmp_path / "data" / name
+        _write_system(system, natoms=2, frames=frames)
+        (system / "type_map.raw").write_text("H O\n")
+    np.save(tmp_path / "data/first/set.000/energy.npy", [0., 0., np.nan])
+    model = tmp_path / "model"
+    model.touch()
+
+    class Model:
+        def __init__(self, path):
+            pass
+
+        def get_type_map(self):
+            return ["H", "O"]
+
+        def eval(self, coord, box, atom_types):
+            return np.zeros(len(coord)), np.ones_like(coord), np.zeros((len(coord), 9))
+
+    monkeypatch.setitem(sys.modules, "deepmd", types.ModuleType("deepmd"))
+    infer = types.ModuleType("deepmd.infer")
+    infer.DeepPot = Model
+    monkeypatch.setitem(sys.modules, "deepmd.infer", infer)
+    output = tmp_path / "evaluation"
+    summary = run(Namespace(
+        dataset_root=tmp_path / "data", manifest=None, model=model, output_root=output,
+        model_label="test", chunk_atoms=4, batch_size=0, group_by="block", max_datasets=0,
+        max_frames_per_dataset=0, model_type_map="", save_arrays=True, continue_on_error=True,
+    ))
+    assert summary["status"] == "PARTIAL" and summary["systems_failed"] == 1
+    arrays = output / "benchmark_arrays.npz"
+    with np.load(arrays) as z:
+        assert z["energy_true"].size == summary["frames_total"] == 2
+        assert z["force_pred"].size == summary["force_components_total"] == 12
+    monkeypatch.setattr(sys, "argv", ["plot", "--arrays", str(arrays), "--output-dir", str(output),
+                                      "--max-points", "2", "--seed", "23"])
+    plot()
+    report = json.loads((output / "parity_density.json").read_text())
+    assert report["seed"] == 23
+    assert report["metrics"]["force_components"]["points"] == 12
+    assert report["metrics"]["force_components"]["points_plotted"] == 2
+    with pytest.raises(FileExistsError):
+        plot()

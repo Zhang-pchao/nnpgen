@@ -60,3 +60,57 @@ def test_inspect_marks_invalid_group_without_overwriting_source(tmp_path):
     assert report["valid"] is False
     assert report["systems"] == 0
     assert report["errors"]
+
+
+def test_mixed_bad_and_valid_roots_fail_closed(tmp_path):
+    _write_group(tmp_path / "valid")
+    _write_group(tmp_path / "incomplete")
+    (tmp_path / "incomplete/type.raw").unlink()
+    (tmp_path / "empty").mkdir()
+    report = inspect_roots([tmp_path, tmp_path / "empty", tmp_path / "missing"])
+    assert not report["valid"] and report["systems"] == 1
+    assert len(report["errors"]) == 3
+    assert all(any(name in e for e in report["errors"]) for name in ("incomplete", "empty", "missing"))
+
+
+def test_invalid_inputs_never_publish_a_manifest(tmp_path):
+    import pytest
+    from argparse import Namespace
+
+    root = tmp_path / "data"
+    _write_group(root)
+    file = root / "set.000/energy.npy"
+    manifest = tmp_path / "systems.tsv"
+    args = Namespace(root=[root], output=manifest, report=None, block="", label="")
+    for values in ([0., np.nan], [np.inf, 1.], 0., [1j, 2j], ["x", "y"]):
+        np.save(file, values)
+        with pytest.raises(ValueError, match="inspection failed"):
+            run_build_manifest(args)
+        assert not manifest.exists()
+    np.save(file, [1., 2.])
+    for types in ("", "-1 1 1", "0 1.0 1", "0 1 2"):
+        (root / "type.raw").write_text(types)
+        assert not inspect_roots([root])["valid"]
+
+
+def test_portable_manifest_can_move_and_never_overwrites_inputs(tmp_path):
+    from argparse import Namespace
+    import pytest
+
+    root = tmp_path / "project"
+    _write_group(root / "system")
+    (root / "system/type_map.raw").write_text("O H\n")
+    manifest = root / "records" / "systems.tsv"
+    args = Namespace(root=[root / "system"], output=manifest, report=None, block="", label="", relative_paths=True)
+    run_build_manifest(args)
+    assert str(tmp_path) not in manifest.read_text()
+    with pytest.raises(FileExistsError):
+        run_build_manifest(args)
+    args.output = root / "system/type.raw"
+    with pytest.raises(FileExistsError):
+        run_build_manifest(args)
+    moved = tmp_path / "relocated"
+    root.rename(moved)
+    row, = read_manifest(moved / "records/systems.tsv")
+    assert row["system_path"] == str(moved / "system")
+    assert len(row["type_sha256"]) == 64

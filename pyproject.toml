@@ -1,14 +1,14 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "nnpgen"
-version = "0.3.0"
+dynamic = ["version"]
 description = "Workflow toolkit for neural network potential generation"
 readme = "README.md"
 requires-python = ">=3.9"
-license = { file = "LICENSE" }
+license = "MIT"
 authors = [
   { name = "nnpgen contributors" }
 ]
@@ -16,7 +16,6 @@ keywords = ["machine-learning-potentials", "molecular-dynamics", "vasp", "deepmd
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Science/Research",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
@@ -28,6 +27,11 @@ dependencies = [
   "tomli>=2.0; python_version < '3.11'",
 ]
 
+[project.urls]
+Repository = "https://github.com/Zhang-pchao/nnpgen"
+Issues = "https://github.com/Zhang-pchao/nnpgen/issues"
+Releases = "https://github.com/Zhang-pchao/nnpgen/releases"
+
 [project.optional-dependencies]
 md = ["ase>=3.23", "mace-torch"]
 deepmd = ["deepmd-kit"]
@@ -36,10 +40,13 @@ lmdb = ["numpy", "lmdb", "msgpack"]
 geo = ["ase>=3.23", "numpy", "scipy"]
 analysis = ["numpy", "ase>=3.23"]
 plot = ["matplotlib", "numpy"]
-dev = ["pytest", "numpy", "ase>=3.23"]
+dev = ["pytest", "numpy", "ase>=3.23", "scipy", "lmdb", "msgpack", "matplotlib", "build"]
 
 [project.scripts]
 nnpgen = "nnpgen.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "nnpgen.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

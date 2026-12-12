@@ -30,14 +30,14 @@ upgrade them deliberately without changing running jobs.
 ## Validation and release
 
 ```bash
-python -m pip install -e '.[dev,lmdb,analysis,plot]' build
+python -m pip install -e '.[dev]'
 python -m pytest -q
 python -m build
 ```
 
 Check public changes for private paths, generated data, weights, credentials and
 unsupported scientific claims. Only reusable source, tests and documentation
-belong in releases. Keep `pyproject.toml` and `nnpgen.__version__` aligned.
+belong in releases. Set the version once in `nnpgen.__version__`. The build reads it statically.
 Fast-forward `main` after integration checks, tag `vX.Y.Z`, publish release notes,
 and verify the remote refs and release assets. Preserve provenance outside the
 public repository when it includes site-specific paths or scientific records.

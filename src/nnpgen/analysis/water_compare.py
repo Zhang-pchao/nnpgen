@@ -5,12 +5,15 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import tempfile
 from pathlib import Path
 
-import numpy as np
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import numpy as np
 
 from .water_structure import STATE_NAMES
-
 
 
 def _load_tasks(path: Path) -> list[dict[str, str]]:
@@ -18,13 +21,22 @@ def _load_tasks(path: Path) -> list[dict[str, str]]:
         rows = list(csv.DictReader(handle, delimiter="\t"))
     if not rows:
         raise ValueError("task manifest is empty")
+    seen = set()
     for row in rows:
+        if not all((row.get(k) or "").strip() for k in ("group", "feature_path")):
+            raise ValueError("task manifest needs nonempty group and feature_path columns")
         feature = Path(row["feature_path"])
         row["feature_path"] = str(feature if feature.is_absolute() else path.parent / feature)
+        identity = (row["group"], Path(row["feature_path"]).resolve())
+        if identity in seen:
+            raise ValueError(f"duplicate feature for group {row['group']}")
+        seen.add(identity)
     return rows
 
 
 def _combine(rows: list[dict[str, str]]) -> dict[str, dict[str, np.ndarray | int]]:
+    import numpy as np
+
     grouped: dict[str, list[dict[str, np.ndarray | int]]] = {}
     definitions = set()
     for row in rows:
@@ -81,6 +93,8 @@ def _combine(rows: list[dict[str, str]]) -> dict[str, dict[str, np.ndarray | int
 
 
 def _oh_stats(values: np.ndarray) -> dict[str, float | int]:
+    import numpy as np
+
     values = np.asarray(values, dtype=float).reshape(-1)
     return {
         "count": int(values.size),
@@ -98,6 +112,8 @@ def _oh_stats(values: np.ndarray) -> dict[str, float | int]:
 
 
 def _summarize(data: dict[str, dict[str, np.ndarray | int]]) -> dict[str, object]:
+    import numpy as np
+
     output: dict[str, object] = {}
     for group, item in data.items():
         state = np.asarray(item["state"])
@@ -176,11 +192,15 @@ def _setup_plotting() -> object:
 
 
 def _density(values: np.ndarray, bins: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    import numpy as np
+
     hist, edges = np.histogram(values, bins=bins, density=True)
     return 0.5 * (edges[:-1] + edges[1:]), hist
 
 
 def _plot_oh(data: dict[str, dict[str, np.ndarray | int]], output: Path) -> None:
+    import numpy as np
+
     plt = _setup_plotting()
     values_all = np.concatenate([np.asarray(item["nearest_oh"]).ravel() for item in data.values()])
     low, high = float(values_all.min()), float(values_all.max())
@@ -210,6 +230,8 @@ def _plot_oh(data: dict[str, dict[str, np.ndarray | int]], output: Path) -> None
 def _plot_state_conditioned(
     data: dict[str, dict[str, np.ndarray | int]], output: Path
 ) -> None:
+    import numpy as np
+
     plt = _setup_plotting()
     values_all = np.concatenate([np.asarray(item["nearest_oh"]).ravel() for item in data.values()])
     low, high = float(values_all.min()), float(values_all.max())
@@ -239,6 +261,8 @@ def _plot_state_conditioned(
 
 
 def _plot_hbond(data: dict[str, dict[str, np.ndarray | int]], output: Path) -> None:
+    import numpy as np
+
     plt = _setup_plotting()
     figure, axes = plt.subplots(1, 2, figsize=(10.2, 4.0))
     for group in data:
@@ -286,16 +310,22 @@ def _write_report(summary: dict[str, object], output: Path) -> None:
 def aggregate(tasks: Path, output: Path, *, plot: bool = False) -> dict[str, object]:
     rows = _load_tasks(tasks)
     data = _combine(rows)
-    output.mkdir(parents=True, exist_ok=False)
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(f"choose a new comparison directory: {output}")
     summary = _summarize(data)
-    (output / "summary.json").write_text(
-        json.dumps(summary, indent=2, sort_keys=True) + "\n"
-    )
-    if plot:
-        _plot_oh(data, output)
-        _plot_state_conditioned(data, output)
-        _plot_hbond(data, output)
-    _write_report(summary, output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        stage = Path(tmp) / "report"
+        stage.mkdir()
+        (stage / "summary.json").write_text(
+            json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        )
+        if plot:
+            _plot_oh(data, stage)
+            _plot_state_conditioned(data, stage)
+            _plot_hbond(data, stage)
+        _write_report(summary, stage)
+        stage.rename(output)
     return summary
 
 

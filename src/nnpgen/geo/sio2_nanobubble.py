@@ -11,20 +11,18 @@ import argparse
 import csv
 import json
 import math
-import os
-import shlex
 import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Tuple
 
-import numpy as np
-from ase import Atoms
-from ase.build import make_supercell
-from ase.geometry import get_distances
-from ase.io import read, write
+from ._run_scripts import add_script_arguments, check_outputs, output_prefix, write_builder_scripts
+
+if TYPE_CHECKING:
+    import numpy as np
+    from ase import Atoms
 
 
 AVOGADRO = 6.02214076e23
@@ -89,6 +87,8 @@ def sphere_volume(radius: float) -> float:
 
 
 def template_diameter(positions: np.ndarray) -> float:
+    import numpy as np
+
     if len(positions) < 2:
         return 0.0
     max_d = 0.0
@@ -100,6 +100,8 @@ def template_diameter(positions: np.ndarray) -> float:
 
 
 def random_rotation_matrix(rng: np.random.Generator) -> np.ndarray:
+    import numpy as np
+
     u1, u2, u3 = rng.random(3)
     q1 = math.sqrt(1.0 - u1) * math.sin(2.0 * math.pi * u2)
     q2 = math.sqrt(1.0 - u1) * math.cos(2.0 * math.pi * u2)
@@ -118,7 +120,7 @@ def random_rotation_matrix(rng: np.random.Generator) -> np.ndarray:
 def add_sio2_nanobubble_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--source-slab", type=Path, required=True, help="Input alpha-SiO2 slab extxyz.")
     parser.add_argument("--output-dir", type=Path, required=True, help="Directory for generated outputs.")
-    parser.add_argument("--output-prefix", default="sio2_nanobubble", help="Output filename prefix.")
+    parser.add_argument("--output-prefix", type=output_prefix, default="sio2_nanobubble", help="Output filename prefix.")
     parser.add_argument("--template-dir", type=Path, required=True, help="Directory containing H2O/N2/ion xyz templates.")
 
     parser.add_argument("--repeat-a", type=int, default=1, help="ASE repeat count along cell vector a.")
@@ -183,12 +185,7 @@ def add_sio2_nanobubble_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--estimate-only", action="store_true", help="Write count/geometry summary without inserting species.")
     parser.add_argument("--type-map", default="", help="Comma-separated LAMMPS element order; default is sorted present elements.")
     parser.add_argument("--skip-lammps-data", action="store_true", help="Do not write ASE LAMMPS atomic data.")
-    parser.add_argument("--write-run-scripts", action="store_true", help="Write reusable shell and SLURM scripts.")
-    parser.add_argument("--run-script-dir", type=Path, default=None, help="Directory for reusable run scripts.")
-    parser.add_argument("--slurm-script-dir", type=Path, default=None, help="Directory for generated SLURM scripts.")
-    parser.add_argument("--log-dir", type=Path, default=None, help="Directory for build and SLURM logs.")
-    parser.add_argument("--conda-env", default=os.environ.get("NNPGEN_CONDA_ENV", "mace_ase_2"))
-    parser.add_argument("--repo-root", type=Path, default=Path.cwd(), help="Repository root to use in generated run scripts.")
+    add_script_arguments(parser)
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -198,6 +195,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 
 def read_first_frame(path: Path) -> Atoms:
+    from ase import Atoms
+    from ase.io import read
+
     atoms = read(str(path), index=0)
     if not isinstance(atoms, Atoms):
         raise TypeError(f"Expected one Atoms frame from {path}")
@@ -225,6 +225,10 @@ def bubble_z_extent(solution_z_min: float, solution_z_max: float, args: argparse
 
 
 def prepare_slab(args: argparse.Namespace) -> Atoms:
+    import numpy as np
+    from ase import Atoms
+    from ase.build import make_supercell
+
     if args.repeat_a < 1 or args.repeat_b < 1:
         raise ValueError("--repeat-a and --repeat-b must be positive integers")
     slab = read_first_frame(args.source_slab).copy()
@@ -283,6 +287,8 @@ def prepare_slab(args: argparse.Namespace) -> Atoms:
 
 
 def build_geometry(slab: Atoms, args: argparse.Namespace) -> BuildGeometry:
+    import numpy as np
+
     cell = np.array(slab.cell.array, dtype=float)
     area_xy = float(np.linalg.norm(np.cross(cell[0], cell[1])))
     if area_xy <= 0.0:
@@ -372,6 +378,8 @@ def load_templates(template_dir: Path, counts: Dict[str, int]) -> Dict[str, Spec
 
 
 def fractional_xy_buffer(cell: np.ndarray, buffer_xy: float) -> Tuple[float, float]:
+    import numpy as np
+
     a_len = float(np.linalg.norm(cell[0]))
     b_len = float(np.linalg.norm(cell[1]))
     if a_len <= 2.0 * buffer_xy or b_len <= 2.0 * buffer_xy:
@@ -380,6 +388,8 @@ def fractional_xy_buffer(cell: np.ndarray, buffer_xy: float) -> Tuple[float, flo
 
 
 def atoms_inside_xy_buffer(trial_pos: np.ndarray, cell: np.ndarray, buffer_xy: float) -> bool:
+    import numpy as np
+
     u_buffer, v_buffer = fractional_xy_buffer(cell, buffer_xy)
     scaled = np.asarray(trial_pos, dtype=float) @ np.linalg.inv(cell)
     u = scaled[:, 0]
@@ -408,6 +418,8 @@ def periodic_uv_delta(u: float, v: float, center_u: float, center_v: float) -> T
 
 
 def bubble_r2_from_uvz(cell: np.ndarray, u: float, v: float, z: float, geometry: BuildGeometry) -> float:
+    import numpy as np
+
     du, dv = periodic_uv_delta(u, v, geometry.bubble_center_u, geometry.bubble_center_v)
     dxy = du * cell[0] + dv * cell[1]
     rxy2 = float(np.dot(dxy[:2], dxy[:2]))
@@ -446,6 +458,9 @@ def sample_candidate_center(
 
 
 def min_distance(points_a: np.ndarray, points_b: np.ndarray, cell: np.ndarray, pbc: Sequence[bool]) -> float:
+    import numpy as np
+    from ase.geometry import get_distances
+
     if points_a.size == 0 or points_b.size == 0:
         return math.inf
     _, d = get_distances(points_a, points_b, cell=cell, pbc=np.array(pbc, dtype=bool))
@@ -456,6 +471,8 @@ class SpatialDistanceGrid:
     """Small cell-list index for exact local distance checks with xy PBC."""
 
     def __init__(self, cell: np.ndarray, cutoff: float) -> None:
+        import numpy as np
+
         self.cell = np.array(cell, dtype=float)
         self.inv_cell = np.linalg.inv(self.cell)
         self.cutoff = max(float(cutoff), 1.0e-6)
@@ -466,6 +483,8 @@ class SpatialDistanceGrid:
         self.bins: Dict[Tuple[int, int, int], List[np.ndarray]] = {}
 
     def _scaled(self, positions: np.ndarray) -> np.ndarray:
+        import numpy as np
+
         scaled = np.asarray(positions, dtype=float) @ self.inv_cell
         scaled[:, 0] = np.mod(scaled[:, 0], 1.0)
         scaled[:, 1] = np.mod(scaled[:, 1], 1.0)
@@ -480,6 +499,8 @@ class SpatialDistanceGrid:
         return iu, iv, iz
 
     def add_positions(self, positions: np.ndarray) -> None:
+        import numpy as np
+
         if positions.size == 0:
             return
         scaled = self._scaled(np.asarray(positions, dtype=float))
@@ -488,6 +509,8 @@ class SpatialDistanceGrid:
             self.bins.setdefault(key, []).append(np.array(pos, dtype=float))
 
     def _candidate_positions(self, points: np.ndarray) -> np.ndarray:
+        import numpy as np
+
         if not self.bins:
             return np.empty((0, 3), dtype=float)
         nu, nv, nw = self.dims
@@ -516,6 +539,8 @@ class SpatialDistanceGrid:
         return np.vstack(candidates)
 
     def min_distance(self, points: np.ndarray) -> float:
+        import numpy as np
+
         pts = np.asarray(points, dtype=float)
         candidates = self._candidate_positions(pts)
         if candidates.size == 0:
@@ -543,6 +568,8 @@ def region_ok_for_trial(
     args: argparse.Namespace,
     region: str,
 ) -> bool:
+    import numpy as np
+
     if not atoms_inside_xy_buffer(trial_pos, cell, args.buffer_xy):
         return False
 
@@ -566,6 +593,8 @@ def place_species(
     geometry: BuildGeometry,
     args: argparse.Namespace,
 ) -> Tuple[List[PlacementRecord], Dict[str, int], Dict[str, int], int, int]:
+    import numpy as np
+
     rng = np.random.default_rng(int(args.seed))
     cell = np.array(slab.cell.array, dtype=float)
     slab_positions = slab.get_positions()
@@ -636,6 +665,8 @@ def place_species(
 
 
 def combine_system(slab: Atoms, placed: Iterable[PlacementRecord], counts: Dict[str, int]) -> Atoms:
+    from ase import Atoms
+
     combined = Atoms(
         symbols=slab.get_chemical_symbols(),
         positions=slab.get_positions().copy(),
@@ -654,11 +685,15 @@ def packmol_xyz_path(path: Path) -> str:
 
 
 def write_plain_xyz(path: Path, atoms: Atoms) -> None:
+    from ase.io import write
+
     path.parent.mkdir(parents=True, exist_ok=True)
     write(str(path), atoms, format="xyz")
 
 
 def packmol_box_bounds(slab: Atoms, geometry: BuildGeometry, args: argparse.Namespace) -> Tuple[float, float, float, float, float, float]:
+    import numpy as np
+
     cell = np.array(slab.cell.array, dtype=float)
     xlo = float(args.buffer_xy)
     ylo = float(args.buffer_xy)
@@ -674,6 +709,8 @@ def run_packmol_placement(
     counts: Dict[str, int],
     args: argparse.Namespace,
 ) -> Tuple[Atoms, Dict[str, int], Dict[str, int], int, int]:
+    import numpy as np
+
     cell = np.array(slab.cell.array, dtype=float)
     if abs(float(cell[0, 1])) > CELL_ZERO_TOLERANCE or abs(float(cell[1, 0])) > CELL_ZERO_TOLERANCE:
         raise ValueError("--placement-backend packmol requires an orthogonal xy cell; use --orthorhombic-hex120-supercell")
@@ -790,6 +827,8 @@ def write_outputs(
     retries: int,
     args: argparse.Namespace,
 ) -> Dict[str, object]:
+    from ase.io import write
+
     out_dir = args.output_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     prefix = args.output_prefix
@@ -902,57 +941,12 @@ def write_outputs(
     return summary
 
 
-def shell_join(items: Sequence[object]) -> str:
-    return " ".join(shlex.quote(str(x)) for x in items)
-
-
 def write_run_scripts(args: argparse.Namespace, argv: Sequence[str]) -> None:
-    out_dir = args.output_dir.resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    run_dir = args.run_script_dir.resolve() if args.run_script_dir is not None else out_dir
-    slurm_dir = args.slurm_script_dir.resolve() if args.slurm_script_dir is not None else out_dir
-    log_dir = args.log_dir.resolve() if args.log_dir is not None else out_dir
-    for directory in (run_dir, slurm_dir, log_dir):
-        directory.mkdir(parents=True, exist_ok=True)
-    run_path = run_dir / f"run_{args.output_prefix}.sh"
-    sbatch_path = slurm_dir / f"submit_{args.output_prefix}.sbatch"
-    repo_root = args.repo_root.resolve()
-    command = shell_join(["python", "-m", "nnpgen", "geo", "build-sio2-nanobubble", *argv])
-    log_path = log_dir / f"{args.output_prefix}.build.log"
-    slurm_log_path = log_dir / f"{args.output_prefix}.slurm-%j.out"
-    run_text = f"""#!/usr/bin/env bash
-set -euo pipefail
-
-if ! command -v module >/dev/null 2>&1; then
-  if [ -f /etc/profile.d/modules.sh ]; then
-    source /etc/profile.d/modules.sh
-  fi
-fi
-
-module load conda
-conda activate {shlex.quote(str(args.conda_env))}
-export PYTHONPATH={shlex.quote(str(repo_root / "src"))}:${{PYTHONPATH:-}}
-cd {shlex.quote(str(out_dir))}
-
-{command} 2>&1 | tee {shlex.quote(str(log_path))}
-"""
-    sbatch_text = f"""#!/usr/bin/env bash
-#SBATCH -N 1
-#SBATCH -n 1
-#SBATCH -t 02:00:00
-#SBATCH --job-name={args.output_prefix[:32]}
-#SBATCH --output={slurm_log_path}
-
-cd {shlex.quote(str(out_dir))}
-bash {shlex.quote(str(run_path))}
-"""
-    run_path.write_text(run_text, encoding="utf-8")
-    sbatch_path.write_text(sbatch_text, encoding="utf-8")
-    os.chmod(run_path, 0o755)
-    os.chmod(sbatch_path, 0o755)
+    write_builder_scripts(args, "build-sio2-nanobubble")
 
 
 def run_sio2_nanobubble(args: argparse.Namespace, argv: Optional[Sequence[str]] = None) -> Dict[str, object]:
+    check_outputs(args)
     slab = prepare_slab(args)
     geometry = build_geometry(slab, args)
     counts = resolve_counts(args, geometry)

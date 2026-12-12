@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from ..utils import write_json
+from ..utils import write_new_json
 
 
 ARRAY_FILES = ("energy", "box", "coord", "force", "virial")
@@ -19,93 +19,139 @@ def composition_key(group: Mapping[str, Any]) -> Tuple[Tuple[str, ...], Tuple[in
     return tuple(str(value) for value in group.get("elements", [])), tuple(int(value) for value in group.get("counts", []))
 
 
-def _line_count(path: Path) -> int:
-    with path.open("r", encoding="utf-8") as handle:
-        return sum(1 for line in handle if line.strip())
+def _count(record, key, default=0):
+    value = record.get(key, default)
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{key} must be a nonnegative integer")
+    return value
+
+
+def _validate_pair(folder, name, frames, width):
+    """Read one RAW row at a time and compare it with the converter's NPY data."""
+    import numpy as np
+
+    raw = folder / (name + ".raw")
+    path = folder / "set.000" / (name + ".npy")
+    if not raw.is_file() or not path.is_file():
+        raise ValueError(f"missing {name}.raw or set.000/{name}.npy")
+    data = np.load(path, mmap_mode="r", allow_pickle=False)
+    if not isinstance(data, np.ndarray) or not data.ndim or len(data) != frames:
+        raise ValueError(f"{name}.npy frame count mismatch")
+    if data.shape != (frames, width) and not (name == "energy" and data.shape == (frames,)):
+        raise ValueError(f"{name}.npy shape mismatch")
+    if data.dtype.kind not in "fiu":
+        raise ValueError(f"{name}.npy requires real numbers")
+    count = 0
+    with raw.open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            if count >= frames:
+                raise ValueError(f"{name}.raw frame count mismatch")
+            values = np.asarray(line.split(), dtype=float)
+            if len(values) != width or not np.isfinite(values).all():
+                raise ValueError(f"invalid {name}.raw at frame {count}")
+            if not np.array_equal(values, data[count].reshape(-1)):
+                raise ValueError(f"{name}.raw and {name}.npy differ at frame {count}")
+            count += 1
+    if count != frames:
+        raise ValueError(f"{name}.raw frame count mismatch")
+
+
+def _validate_summary(root, summary):
+    from .manifest import _read_type_metadata, discover_groups
+
+    if not isinstance(summary, dict):
+        raise ValueError("expected an object")
+    groups = summary.get("groups", [summary] if "elements" in summary else [])
+    if not isinstance(groups, list) or not groups:
+        raise ValueError("expected at least one group")
+    errors = []
+    if _count(summary, "frames_skipped") or _count(summary, "frames_skipped_invalid_poscar"):
+        errors.append("converter skipped OUTCAR or POSCAR frames")
+
+    reports = []
+    total = 0
+    seen = set()
+    directories = set()
+    for index, group in enumerate(groups, start=1):
+        if not isinstance(group, dict):
+            raise ValueError(f"group {index} must be an object")
+        elements, counts = group.get("elements"), group.get("counts")
+        if (not isinstance(elements, list) or not isinstance(counts, list) or not elements
+                or len(elements) != len(counts)
+                or not all(isinstance(e, str) and e.strip() for e in elements)
+                or len(set(elements)) != len(elements)
+                or not all(type(n) is int and n > 0 for n in counts)):
+            raise ValueError(f"group {index} has invalid composition")
+        key = composition_key(group)
+        if key in seen:
+            raise ValueError(f"duplicate composition: {key}")
+        seen.add(key)
+        # Use basenames so that validated archives remain relocatable.
+        folder = root
+        if len(groups) > 1:
+            name = Path(str(group.get("output_dir", ""))).name
+            if not name or name == ".." or (root / name).is_symlink():
+                raise ValueError(f"group {index} has invalid output_dir")
+            folder = root / name
+        if folder in directories:
+            raise ValueError(f"duplicate group directory: {folder}")
+        directories.add(folder)
+
+        frames = _count(group, "frames_converted")
+        total += frames
+        issues = []
+        if not frames or _count(group, "frames_selected", frames) != frames or _count(group, "frames_skipped"):
+            issues.append("selected/converted frame counts do not match")
+        atoms = sum(counts)
+        if _count(group, "natoms", atoms) != atoms:
+            issues.append("atom count mismatch")
+        if any(p.is_dir() and p.name != "set.000" for p in folder.glob("set.*")):
+            issues.append("unexpected sets outside converter set.000")
+        for name in ARRAY_FILES:
+            width = {"energy": 1, "box": 9, "virial": 9}.get(name, atoms * 3)
+            try:
+                _validate_pair(folder, name, frames, width)
+            except (OSError, ValueError, EOFError) as exc:
+                issues.append(f"cannot validate {name}: {exc}")
+
+        try:
+            metadata = _read_type_metadata(folder)
+            names = metadata["type_map"]
+            if (metadata["natoms"] != atoms or names != group.get("type_order", names)
+                    or names != summary.get("type_order", names)):
+                issues.append("type metadata mismatch")
+            else:
+                expected = [name for name, n in zip(elements, counts) for _ in range(n)]
+                if [names[i] for i in metadata["types"]] != expected:
+                    issues.append("type.raw does not match POSCAR species order and counts")
+        except (OSError, ValueError) as exc:
+            issues.append(f"cannot read type metadata: {exc}")
+        errors.extend(f"group {index}: {issue}" for issue in issues)
+        reports.append({"composition": [elements, counts], "directory": str(folder),
+                        "frames": frames, "valid": not issues})
+
+    if not errors and directories != set(discover_groups([root])):
+        errors.append("converter summary does not cover all dataset groups")
+    if _count(summary, "frames_converted", total) != total or _count(summary, "frames_selected", total) != total:
+        errors.append("top-level frame count mismatch")
+    if _count(summary, "group_count", len(groups)) != len(groups):
+        errors.append("top-level group count mismatch")
+    return {"valid": not errors, "root": str(root), "errors": errors, "frames": total, "groups": reports}
 
 
 def validate_dp_dataset(root: Path) -> Dict[str, Any]:
-    """Validate converter summaries, RAW files, NPY arrays, and type metadata."""
-
-    import numpy as np
-
+    """Validate VASP converter summaries, RAW and NPY values, and type metadata."""
     root = Path(root).expanduser().resolve()
-    errors: List[str] = []
-    summary_path = root / "convert_summary.json"
-    if not summary_path.is_file():
-        return {"valid": False, "root": str(root), "errors": ["missing convert_summary.json"], "groups": []}
+    path = root / "convert_summary.json"
     try:
-        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        if not path.is_file():
+            raise ValueError("missing convert_summary.json")
+        return _validate_summary(root, json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError) as exc:
-        return {"valid": False, "root": str(root), "errors": ["invalid convert_summary.json: {0}".format(exc)], "groups": []}
-
-    groups = summary.get("groups")
-    if not isinstance(groups, list) or not groups:
-        groups = [summary] if summary.get("elements") else []
-    if int(summary.get("frames_skipped", 0) or 0):
-        errors.append("converter skipped OUTCAR frames")
-    if int(summary.get("frames_skipped_invalid_poscar", 0) or 0):
-        errors.append("converter skipped invalid POSCAR frames")
-
-    group_reports: List[Dict[str, Any]] = []
-    total_frames = 0
-    seen_compositions = set()
-    multi_group = len(groups) > 1
-    for index, group in enumerate(groups, start=1):
-        key = composition_key(group)
-        if not key[0] or len(key[0]) != len(key[1]):
-            errors.append("group {0} has invalid composition".format(index))
-        if key in seen_compositions:
-            errors.append("duplicate composition: {0}".format(key))
-        seen_compositions.add(key)
-        group_dir = root / Path(str(group.get("output_dir", ""))).name if multi_group else root
-        expected = int(group.get("frames_converted", 0) or 0)
-        selected = int(group.get("frames_selected", expected) or 0)
-        total_frames += expected
-        group_errors: List[str] = []
-        if expected <= 0 or selected != expected or int(group.get("frames_skipped", 0) or 0):
-            group_errors.append("selected/converted frame counts do not match")
-        for name in ARRAY_FILES:
-            raw_path = group_dir / (name + ".raw")
-            npy_path = group_dir / "set.000" / (name + ".npy")
-            if not raw_path.is_file() or not npy_path.is_file():
-                group_errors.append("missing {0}.raw or set.000/{0}.npy".format(name))
-                continue
-            try:
-                if _line_count(raw_path) != expected:
-                    group_errors.append("{0}.raw frame count mismatch".format(name))
-                if int(np.load(str(npy_path), mmap_mode="r").shape[0]) != expected:
-                    group_errors.append("{0}.npy frame count mismatch".format(name))
-            except (OSError, ValueError) as exc:
-                group_errors.append("cannot read {0}: {1}".format(name, exc))
-        type_path = group_dir / "type.raw"
-        type_map_path = group_dir / "type_map.raw"
-        atom_count = sum(key[1])
-        if not type_path.is_file() or not type_map_path.is_file():
-            group_errors.append("missing type.raw or type_map.raw")
-        else:
-            try:
-                types = [int(line) for line in type_path.read_text(encoding="utf-8").split()]
-                type_map = type_map_path.read_text(encoding="utf-8").split()
-                if len(types) != atom_count or not type_map or any(value < 0 or value >= len(type_map) for value in types):
-                    group_errors.append("type metadata mismatch")
-            except (OSError, ValueError) as exc:
-                group_errors.append("cannot read type metadata: {0}".format(exc))
-        errors.extend("group {0}: {1}".format(index, message) for message in group_errors)
-        group_reports.append(
-            {
-                "composition": [list(key[0]), list(key[1])],
-                "directory": str(group_dir),
-                "frames": expected,
-                "valid": not group_errors,
-            }
-        )
-
-    if int(summary.get("frames_converted", total_frames) or 0) != total_frames:
-        errors.append("top-level frame count mismatch")
-    if int(summary.get("group_count", len(groups)) or 0) != len(groups):
-        errors.append("top-level group count mismatch")
-    return {"valid": not errors, "root": str(root), "errors": errors, "frames": total_frames, "groups": group_reports}
+        return {"valid": False, "root": str(root), "errors": [f"invalid convert_summary.json: {exc}"],
+                "frames": 0, "groups": []}
 
 
 def require_valid_dp_dataset(root: Path) -> Dict[str, Any]:
@@ -117,13 +163,13 @@ def require_valid_dp_dataset(root: Path) -> Dict[str, Any]:
 
 def add_validation_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dataset-root", type=Path, required=True, help="DP dataset root to validate.")
-    parser.add_argument("--output", type=Path, default=None, help="Optional JSON validation report.")
+    parser.add_argument("--output", type=Path, default=None, help="New JSON report path (existing files are preserved).")
 
 
 def run_validation(args: argparse.Namespace) -> Dict[str, Any]:
     report = validate_dp_dataset(args.dataset_root)
     if args.output:
-        write_json(args.output.expanduser().resolve(), report)
+        write_new_json(args.output.expanduser(), report)
     print(json.dumps(report, indent=2, sort_keys=True))
     if not report["valid"]:
         raise ValueError("DP dataset validation failed")
@@ -131,7 +177,7 @@ def run_validation(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
-    parser = argparse.ArgumentParser(description="Validate RAW, NPY, set.000, and type metadata in DP data.")
+    parser = argparse.ArgumentParser(description="Validate VASP converter RAW, set.000 NPY, type metadata and convert_summary.json.")
     add_validation_arguments(parser)
     run_validation(parser.parse_args(argv))
 

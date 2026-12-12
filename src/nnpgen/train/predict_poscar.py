@@ -7,6 +7,7 @@ import json
 import re
 import shlex
 import subprocess
+import tempfile
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,7 +47,14 @@ def _frame_sort_key(frame_dir: Path) -> Tuple[int, int, str]:
     return (10**12, 10**12, str(frame_dir))
 
 
-def _find_frame_dirs(input_root: Path) -> List[Path]:
+def _find_frame_dirs(input_root: Path, frame_glob: str = "") -> List[Path]:
+    if frame_glob:
+        if Path(frame_glob).is_absolute() or ".." in Path(frame_glob).parts:
+            raise ValueError("--frame-glob must be relative to the input root")
+        matches = {p.resolve() for p in input_root.glob(frame_glob) if (p / "POSCAR").is_file()}
+        if any(p != input_root.resolve() and input_root.resolve() not in p.parents for p in matches):
+            raise ValueError("Frame directory outside the input root")
+        return sorted(matches, key=_frame_sort_key)
     frame_dirs: List[Path] = []
 
     if (input_root / "POSCAR").is_file():
@@ -353,7 +361,11 @@ def _parse_poscar(poscar_path: Path, type_map: List[str]) -> Dict[str, object]:
 
     if scale <= 0:
         raise ValueError("Unsupported POSCAR scale <= 0 in {0}".format(poscar_path))
+    if len(lines[1].split()) != 1:
+        raise ValueError(f"Expected a single POSCAR scale in {poscar_path}")
     lattice = lattice * scale
+    if lattice.shape != (3, 3) or not np.isfinite(lattice).all() or np.linalg.matrix_rank(lattice) < 3:
+        raise ValueError(f"Invalid cell in {poscar_path}")
 
     elements = lines[5].split()
     if not elements:
@@ -364,7 +376,7 @@ def _parse_poscar(poscar_path: Path, type_map: List[str]) -> Dict[str, object]:
     except Exception as exc:
         raise ValueError("Invalid atom counts line in POSCAR: {0}".format(poscar_path)) from exc
 
-    if len(elements) != len(counts):
+    if len(elements) != len(counts) or any(n <= 0 for n in counts):
         raise ValueError("Element/count length mismatch in POSCAR: {0}".format(poscar_path))
 
     natoms = int(sum(counts))
@@ -403,6 +415,8 @@ def _parse_poscar(poscar_path: Path, type_map: List[str]) -> Dict[str, object]:
     else:
         raise ValueError("Unsupported coordinate mode {0} in POSCAR: {1}".format(mode, poscar_path))
 
+    if not np.isfinite(coord_cart).all():
+        raise ValueError(f"Non-finite coordinates in {poscar_path}")
     map_index = {e: i for i, e in enumerate(type_map)}
     atom_types: List[int] = []
     atom_symbols: List[str] = []
@@ -466,12 +480,13 @@ def _collect_by_group(frame_dirs: List[Path], type_map: List[str]) -> Tuple["Ord
 
 def add_predict_poscar_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--input-root", required=True, help="Path containing system_*/frame_*/POSCAR or frame_* directories")
-    parser.add_argument("--output-dir", required=True, help="Output DP-data directory")
+    parser.add_argument("--frame-glob", default="", help="Relative directory glob for custom POSCAR layouts, for example '*/samples/*'")
+    parser.add_argument("--output-dir", required=True, help="New or empty output DP-data directory")
     parser.add_argument("--model", required=True, help="DeepMD model checkpoint (.pt/.pb)")
     parser.add_argument(
         "--type-map",
         default=",".join(ELEMENT_ORDER),
-        help="Comma-separated output type map; model atom types are read from the checkpoint.",
+        help="Output type map (CSV). Defaults to NNPGEN_ELEMENT_ORDER or the checkpoint type map.",
     )
     parser.add_argument("--max-frames", type=int, default=0, help="0 means all")
     parser.add_argument("--batch-size", type=int, default=8, help="Inference batch size per composition group")
@@ -523,8 +538,20 @@ def add_predict_poscar_arguments(parser: argparse.ArgumentParser) -> None:
 def run_predict_poscar(args: argparse.Namespace) -> Dict[str, object]:
     if np is None:
         raise RuntimeError('NumPy is required; install nnpgen with the "dataset" extra')
-    input_root = Path(args.input_root)
-    output_dir = Path(args.output_dir)
+    output_dir = Path(args.output_dir).expanduser()
+    if output_dir.is_symlink() or (output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir()))):
+        raise FileExistsError(f"Output must be new or empty: {output_dir}")
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_dir.parent, prefix=".nnpgen-predict-") as temporary:
+        stage = Path(temporary)
+        summary = _predict_to_stage(args, stage, output_dir)
+        stage.rename(output_dir)
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return summary
+
+
+def _predict_to_stage(args: argparse.Namespace, stage: Path, output_dir: Path) -> Dict[str, object]:
+    input_root = Path(args.input_root).expanduser()
     model_path = Path(args.model)
     output_type_map = [x.strip() for x in str(args.type_map).split(",") if x.strip()]
 
@@ -532,12 +559,14 @@ def run_predict_poscar(args: argparse.Namespace) -> Dict[str, object]:
         raise ValueError("input-root not found: {0}".format(input_root))
     if not model_path.is_file():
         raise ValueError("model not found: {0}".format(model_path))
-    if not output_type_map:
-        raise ValueError("type-map is empty")
+    if len(set(output_type_map)) != len(output_type_map):
+        raise ValueError("Duplicate entries in output type map")
     if int(args.batch_size) <= 0:
         raise ValueError("batch-size must be > 0")
 
-    frame_dirs_all = _find_frame_dirs(input_root)
+    if args.max_frames < 0:
+        raise ValueError("max-frames must be >= 0")
+    frame_dirs_all = _find_frame_dirs(input_root, getattr(args, "frame_glob", ""))
     if not frame_dirs_all:
         raise ValueError("No frame directories with POSCAR found under: {0}".format(input_root))
 
@@ -644,7 +673,13 @@ def run_predict_poscar(args: argparse.Namespace) -> Dict[str, object]:
     model_type_map = [str(value) for value in dp.get_type_map()]
     if not model_type_map:
         raise ValueError("model type map is empty")
+    if len(set(model_type_map)) != len(model_type_map):
+        raise ValueError("Duplicate entries in checkpoint type map")
+    if not output_type_map:
+        output_type_map = model_type_map.copy()
     grouped, skipped_group = _collect_by_group(frame_dirs, model_type_map)
+    if skipped_group:
+        raise ValueError(f"Invalid POSCAR at {skipped_group[0]['frame']}: {skipped_group[0]['error']}")
     if not grouped:
         raise ValueError("No valid frames after POSCAR parsing")
 
@@ -662,9 +697,9 @@ def run_predict_poscar(args: argparse.Namespace) -> Dict[str, object]:
             raise ValueError("Elements missing from output type map: {0}".format(missing_output_types))
 
         if single_group:
-            out_group = output_dir
+            out_group = stage
         else:
-            out_group = output_dir / _group_dir_name(idx, elements, counts)
+            out_group = stage / _group_dir_name(idx, elements, counts)
 
         all_energy: List[float] = []
         all_force: List[np.ndarray] = []
@@ -698,7 +733,7 @@ def run_predict_poscar(args: argparse.Namespace) -> Dict[str, object]:
                     batch_box.append(parsed["box"].reshape(-1))
                     batch_frame_names.append(str(frame_dir))
                 except Exception as exc:
-                    skipped_frames.append({"frame": str(frame_dir), "error": str(exc)})
+                    raise ValueError(f"Invalid POSCAR at {frame_dir}: {exc}") from exc
 
             if not batch_coord:
                 continue
@@ -712,9 +747,9 @@ def run_predict_poscar(args: argparse.Namespace) -> Dict[str, object]:
                 force = np.array(pred[1], dtype=float).reshape(len(batch_frame_names), natoms, 3)
                 virial = np.array(pred[2], dtype=float).reshape(len(batch_frame_names), 9)
             except Exception as exc:
-                for frame_name in batch_frame_names:
-                    skipped_frames.append({"frame": frame_name, "error": "DeepPot eval failed: {0}".format(exc)})
-                continue
+                raise RuntimeError(f"DeepPot evaluation failed for batch starting at {batch_frame_names[0]}: {exc}") from exc
+            if len(energy) != len(batch_frame_names) or not all(np.isfinite(a).all() for a in (energy, force, virial)):
+                raise ValueError(f"Invalid prediction for batch starting at {batch_frame_names[0]}")
 
             for i, frame_name in enumerate(batch_frame_names):
                 all_energy.append(float(energy[i]))
@@ -755,7 +790,7 @@ def run_predict_poscar(args: argparse.Namespace) -> Dict[str, object]:
                     fw.write(fr + "\n")
 
         group_summary = {
-            "output_dir": str(out_group),
+            "output_dir": str(output_dir / out_group.relative_to(stage)),
             "elements": elements,
             "counts": counts,
             "natoms": natoms,
@@ -789,10 +824,7 @@ def run_predict_poscar(args: argparse.Namespace) -> Dict[str, object]:
         "invalid_poscar_examples": skipped_group[:20],
     }
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "predict_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    (stage / "predict_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     return summary
 
 

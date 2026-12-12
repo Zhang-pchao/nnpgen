@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
 import json
 import re
-from collections import OrderedDict
+import tempfile
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Sequence, Tuple
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 
-DEFAULT_TYPE_ORDER = ["H", "O", "N", "Na", "Cl", "Ti", "C", "Si"]
+def _check_names(names: List[str]) -> None:
+    if (not names or len(set(names)) != len(names)
+            or any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.+-]*", name) for name in names)):
+        raise ValueError(f"Expected unique, nonempty type names: {names}")
 
 
 def _extract_idx(name: str, prefix: str) -> int:
@@ -31,7 +37,8 @@ def _parse_poscar(poscar_path: Path) -> Tuple[List[str], List[int]]:
         raise ValueError("Invalid POSCAR (too short): {0}".format(poscar_path))
     elements = lines[5].split()
     counts = [int(x) for x in lines[6].split()]
-    if len(elements) != len(counts):
+    _check_names(elements)
+    if len(elements) != len(counts) or any(n <= 0 for n in counts):
         raise ValueError("POSCAR element/count mismatch: {0}".format(poscar_path))
     return elements, counts
 
@@ -43,19 +50,24 @@ def _find_last_index(lines: Sequence[str], token: str) -> int:
     return -1
 
 
+_NUMBER = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[EeDd][-+]?\d+)?")
+
+
 def _float_tokens(line: str) -> List[float]:
-    vals: List[float] = []
-    for tok in re.findall(r"[-+]?\d*\.\d+(?:[Ee][-+]?\d+)?|[-+]?\d+(?:[Ee][-+]?\d+)?", line):
-        vals.append(float(tok))
-    return vals
+    # VASP fixed-width fields may abut a minus sign. Never shift columns
+    # silently when a value is replaced by asterisks or NaN.
+    if _NUMBER.sub("", line).strip():
+        return []
+    return [float(tok.lower().replace("d", "e")) for tok in _NUMBER.findall(line)]
 
 
 def _parse_energy(lines: Sequence[str]) -> float:
     for line in reversed(lines):
         if "TOTEN" in line and "energy" in line:
-            m = re.search(r"TOTEN\s*=\s*([-+]?\d*\.\d+(?:[Ee][-+]?\d+)?|[-+]?\d+(?:[Ee][-+]?\d+)?)", line)
-            if m:
-                return float(m.group(1))
+            m = re.search(r"TOTEN\s*=\s*(\S+)", line)
+            if m and _NUMBER.fullmatch(m.group(1)):
+                return float(m.group(1).lower().replace("d", "e"))
+            raise ValueError("Invalid final TOTEN")
     raise ValueError("Cannot find TOTEN line")
 
 
@@ -86,11 +98,14 @@ def _parse_coord_force(lines: Sequence[str], natoms: int) -> Tuple[List[float], 
     i = idx + 2
     while i < len(lines) and len(coords) < natoms * 3:
         vals = _float_tokens(lines[i])
-        if len(vals) >= 6:
-            coords.extend(vals[0:3])
-            forces.extend(vals[3:6])
+        if len(vals) != 6:
+            break
+        coords.extend(vals[0:3])
+        forces.extend(vals[3:6])
         i += 1
 
+    if i < len(lines) and len(_float_tokens(lines[i])) == 6:
+        raise ValueError(f"Extra atoms in TOTAL-FORCE block, expected {natoms}")
     if len(coords) != natoms * 3 or len(forces) != natoms * 3:
         raise ValueError("Incomplete coord/force block: got {0} atoms expected {1}".format(len(coords) // 3, natoms))
     return coords, forces
@@ -102,8 +117,8 @@ def _parse_virial(lines: Sequence[str]) -> List[float]:
     for line in reversed(lines):
         if not re.match(r"^\s*Total\s+", line):
             continue
-        vals = _float_tokens(line)
-        if len(vals) < 6:
+        vals = _float_tokens(line.partition("Total")[2])
+        if len(vals) != 6:
             continue
         xx, yy, zz, xy, yz, zx = vals[:6]
         return [xx, xy, zx, xy, yy, yz, zx, yz, zz]
@@ -111,11 +126,15 @@ def _parse_virial(lines: Sequence[str]) -> List[float]:
 
 
 def _parse_outcar(outcar_path: Path, natoms: int) -> Tuple[float, List[float], List[float], List[float], List[float]]:
+    import numpy as np
+
     lines = outcar_path.read_text(errors="ignore").splitlines()
     energy = _parse_energy(lines)
     cell = _parse_cell(lines)
     coords, forces = _parse_coord_force(lines, natoms)
     virial = _parse_virial(lines)
+    if not all(np.isfinite(a).all() for a in (energy, virial, forces, coords, cell)):
+        raise ValueError("Non-finite OUTCAR values")
     return energy, virial, forces, coords, cell
 
 
@@ -124,12 +143,13 @@ def _collect_frame_dirs(
     require_finished_task_info: bool,
     require_tag_finished: bool,
     max_frames: int,
+    frame_glob: str = "system_*/frame_*",
 ) -> List[Path]:
     frames: List[Path] = []
-    for frame_dir in input_root.glob("system_*/frame_*"):
-        outcar = frame_dir / "OUTCAR"
-        poscar = frame_dir / "POSCAR"
-        if not outcar.is_file() or not poscar.is_file():
+    if max_frames < 0 or not frame_glob or Path(frame_glob).is_absolute() or ".." in Path(frame_glob).parts:
+        raise ValueError("Use a nonnegative --max-frames and a relative --frame-glob under the input root")
+    for frame_dir in ([input_root] if frame_glob == "." else input_root.glob(frame_glob)):
+        if not frame_dir.is_dir():
             continue
 
         if require_tag_finished and not (frame_dir / "tag_finished").is_file():
@@ -141,9 +161,9 @@ def _collect_frame_dirs(
                 continue
             try:
                 info = json.loads(ti.read_text())
-            except Exception:
+            except (ValueError, OSError):
                 continue
-            if str(info.get("status", "")).strip().lower() != "finished":
+            if not isinstance(info, dict) or str(info.get("status", "")).strip().lower() != "finished":
                 continue
 
         frames.append(frame_dir)
@@ -155,6 +175,8 @@ def _collect_frame_dirs(
 
 
 def _write_raw(path: Path, rows: np.ndarray) -> None:
+    import numpy as np
+
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savetxt(str(path), rows)
 
@@ -190,6 +212,8 @@ def _convert_one_group(
     counts: List[int],
     type_order: List[str],
 ) -> Dict[str, object]:
+    import numpy as np
+
     natoms = int(sum(counts))
 
     all_energy: List[float] = []
@@ -197,7 +221,6 @@ def _convert_one_group(
     all_force: List[List[float]] = []
     all_coord: List[List[float]] = []
     all_box: List[List[float]] = []
-    skipped: List[Dict[str, str]] = []
 
     for frame_dir in frame_dirs:
         try:
@@ -207,20 +230,8 @@ def _convert_one_group(
             all_force.append(f)
             all_coord.append(c)
             all_box.append(b)
-        except Exception as exc:
-            skipped.append({"frame": str(frame_dir), "error": str(exc)})
-
-    if not all_energy:
-        return {
-            "output_dir": str(output_dir),
-            "natoms": natoms,
-            "elements": elements,
-            "counts": counts,
-            "frames_selected": len(frame_dirs),
-            "frames_converted": 0,
-            "frames_skipped": len(skipped),
-            "skipped_examples": skipped[:10],
-        }
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{frame_dir}/OUTCAR: {exc}") from exc
 
     output_dir.mkdir(parents=True, exist_ok=True)
     set_dir = output_dir / "set.000"
@@ -253,23 +264,27 @@ def _convert_one_group(
         "counts": counts,
         "frames_selected": len(frame_dirs),
         "frames_converted": len(all_energy),
-        "frames_skipped": len(skipped),
+        "frames_skipped": 0,
         "type_order": type_order,
-        "skipped_examples": skipped[:10],
+        "skipped_examples": [],
     }
-    with (output_dir / "convert_summary.json").open("w") as f:
-        json.dump(summary, f, indent=2, sort_keys=True)
-        f.write("\n")
     return summary
 
 
+def _write_summary(directory, summary):
+    with (directory / "convert_summary.json").open("x", encoding="utf-8") as handle:
+        json.dump(summary, handle, indent=2, sort_keys=True, allow_nan=False)
+        handle.write("\n")
+
+
 def add_vasp_sp2dpdata_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--input-root", required=True, help="Root containing system_*/frame_*/POSCAR and OUTCAR files")
-    parser.add_argument("--output-dir", required=True, help="Output DP dataset directory")
+    parser.add_argument("--input-root", required=True, help="Root containing frame directories with POSCAR and OUTCAR")
+    parser.add_argument("--output-dir", required=True, help="New or empty output DP dataset directory")
+    parser.add_argument("--frame-glob", default="system_*/frame_*",
+                        help="Relative directory glob. Use . for the root itself (default: system_*/frame_*)")
     parser.add_argument(
         "--type-order",
-        default=",".join(DEFAULT_TYPE_ORDER),
-        help="Comma-separated type_map order, default H,O,N,Na,Cl,Ti,C,Si",
+        help="Comma-separated global type_map order. By default use first appearance in selected POSCARs.",
     )
     parser.add_argument("--require-finished-task-info", action="store_true", help="Require task_info.json status=finished")
     parser.add_argument("--require-tag-finished", action="store_true", help="Require tag_finished file")
@@ -277,83 +292,65 @@ def add_vasp_sp2dpdata_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def run_vasp_sp2dpdata(args: argparse.Namespace) -> Dict[str, object]:
-    input_root = Path(args.input_root)
-    output_dir = Path(args.output_dir)
-    type_order = [x.strip() for x in str(args.type_order).split(",") if x.strip()]
-
+    input_root = Path(args.input_root).expanduser()
+    output_dir = Path(args.output_dir).expanduser()
     if not input_root.is_dir():
-        raise ValueError("input-root does not exist: {0}".format(input_root))
+        raise ValueError(f"input-root does not exist: {input_root}")
+    if output_dir.is_symlink() or (output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir()))):
+        raise FileExistsError(f"Choose a new or empty output directory: {output_dir}")
 
-    frame_dirs = _collect_frame_dirs(
-        input_root=input_root,
-        require_finished_task_info=bool(args.require_finished_task_info),
-        require_tag_finished=bool(args.require_tag_finished),
-        max_frames=int(args.max_frames),
+    frames = _collect_frame_dirs(
+        input_root, args.require_finished_task_info, args.require_tag_finished,
+        args.max_frames, getattr(args, "frame_glob", "system_*/frame_*"),
     )
-    if not frame_dirs:
-        raise ValueError("No eligible frames found under: {0}".format(input_root))
+    if not frames:
+        raise ValueError(f"No eligible frames found under: {input_root}")
 
-    skipped_poscar: List[Dict[str, str]] = []
-    grouped: "OrderedDict[Tuple[Tuple[str, ...], Tuple[int, ...]], List[Path]]" = OrderedDict()
-
-    for frame_dir in frame_dirs:
+    grouped = {}
+    names = {}
+    for frame in frames:
         try:
-            elems, cnts = _parse_poscar(frame_dir / "POSCAR")
-        except Exception as exc:
-            skipped_poscar.append({"frame": str(frame_dir), "error": str(exc)})
-            continue
-        key = (tuple(elems), tuple(cnts))
-        grouped.setdefault(key, []).append(frame_dir)
+            elements, counts = _parse_poscar(frame / "POSCAR")
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{frame}/POSCAR: {exc}") from exc
+        for element in elements:
+            names.setdefault(element, None)
+        grouped.setdefault((tuple(elements), tuple(counts)), []).append(frame)
 
-    if not grouped:
-        raise ValueError("No frames with valid POSCAR under: {0}".format(input_root))
+    order = getattr(args, "type_order", None)
+    type_order = list(names) if order is None else [name.strip() for name in order.split(",")]
+    _check_names(type_order)
+    unknown = sorted(set(names).difference(type_order))
+    if unknown:
+        raise ValueError(f"Elements missing from --type-order: {unknown}")
 
-    group_items = sorted(grouped.items(), key=lambda kv: (sum(kv[0][1]), list(kv[0][0])))
+    items = sorted(grouped.items(), key=lambda item: (sum(item[0][1]), item[0][0]))
+    summaries = []
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_dir.parent, prefix=".nnpgen-convert-") as temp:
+        stage = Path(temp) / "dataset"
+        for idx, ((elements, counts), selected) in enumerate(items, start=1):
+            relative = "." if len(items) == 1 else _group_dir_name(idx, list(elements), list(counts))
+            group = _convert_one_group(stage / relative, selected, list(elements), list(counts), type_order)
+            group["output_dir"] = str(output_dir / relative)
+            if len(items) > 1:
+                _write_summary(stage / relative, group)
+            summaries.append(group)
 
-    summaries: List[Dict[str, object]] = []
-
-    single_group = len(group_items) == 1
-    for idx, (key, g_frames) in enumerate(group_items, start=1):
-        elems = list(key[0])
-        cnts = list(key[1])
-        if single_group:
-            out_group_dir = output_dir
-        else:
-            out_group_dir = output_dir / _group_dir_name(idx, elems, cnts)
-
-        s = _convert_one_group(
-            output_dir=out_group_dir,
-            frame_dirs=g_frames,
-            elements=elems,
-            counts=cnts,
-            type_order=type_order,
-        )
-        summaries.append(s)
-
-    total_converted = int(sum(int(x.get("frames_converted", 0)) for x in summaries))
-    total_selected = int(sum(int(x.get("frames_selected", 0)) for x in summaries))
-    total_skipped_parse = int(sum(int(x.get("frames_skipped", 0)) for x in summaries))
-
-    if total_converted <= 0:
-        raise ValueError("All frames failed to parse under: {0}".format(input_root))
-
-    summary = {
-        "input_root": str(input_root),
-        "output_dir": str(output_dir),
-        "groups": summaries,
-        "group_count": len(summaries),
-        "frames_selected": total_selected,
-        "frames_converted": total_converted,
-        "frames_skipped": total_skipped_parse,
-        "frames_skipped_invalid_poscar": len(skipped_poscar),
-        "invalid_poscar_examples": skipped_poscar[:10],
-        "type_order": type_order,
-    }
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    with (output_dir / "convert_summary.json").open("w") as f:
-        json.dump(summary, f, indent=2, sort_keys=True)
-        f.write("\n")
+        summary = {
+            "input_root": str(input_root),
+            "output_dir": str(output_dir),
+            "groups": summaries,
+            "group_count": len(summaries),
+            "frames_selected": len(frames),
+            "frames_converted": len(frames),
+            "frames_skipped": 0,
+            "frames_skipped_invalid_poscar": 0,
+            "invalid_poscar_examples": [],
+            "type_order": type_order,
+        }
+        _write_summary(stage, summary)
+        stage.rename(output_dir)
 
     print(json.dumps(summary, indent=2, sort_keys=True))
     return summary

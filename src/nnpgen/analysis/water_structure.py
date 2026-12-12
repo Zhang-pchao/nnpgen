@@ -11,15 +11,18 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 STATE_NAMES = ("neutral_like", "single_ion_pair", "other")
 
 
 def minimum_image(delta: np.ndarray, cell: np.ndarray) -> np.ndarray:
     """Return minimum-image displacements for a cell stored as row vectors."""
+    import numpy as np
+
     delta = np.asarray(delta, dtype=float)
     cell = np.asarray(cell, dtype=float).reshape(3, 3)
     from ase.geometry import find_mic
@@ -32,6 +35,8 @@ def minimum_image(delta: np.ndarray, cell: np.ndarray) -> np.ndarray:
 
 def classify_coordination(counts: np.ndarray) -> int:
     """Classify nearest-oxygen H counts as neutral, one ion pair, or other."""
+    import numpy as np
+
     counts = np.asarray(counts, dtype=int)
     if np.all(counts == 2):
         return 0
@@ -45,6 +50,8 @@ def classify_coordination(counts: np.ndarray) -> int:
 
 
 def _largest_component_size(nnodes: int, edges: set[tuple[int, int]]) -> int:
+    import numpy as np
+
     parent = np.arange(nnodes, dtype=int)
     size = np.ones(nnodes, dtype=int)
 
@@ -75,6 +82,8 @@ def analyze_frame(
     angle_cutoff_deg: float = 150.0,
 ) -> dict[str, object]:
     """Analyze one periodic water frame."""
+    import numpy as np
+
     coords = np.asarray(coords, dtype=float)
     if not np.isfinite(oo_cutoff) or oo_cutoff <= 0 or not 0 < angle_cutoff_deg <= 180:
         raise ValueError("invalid hydrogen-bond cutoffs")
@@ -148,7 +157,7 @@ def _set_directories(path: Path) -> list[Path]:
     directories = sorted(
         item
         for item in path.glob("set.*")
-        if item.is_dir() and (item / "coord.npy").is_file()
+        if item.is_dir()
     )
     if not directories:
         raise FileNotFoundError(f"no DeepMD set.* directories under {path}")
@@ -158,14 +167,18 @@ def _set_directories(path: Path) -> list[Path]:
 def _iter_frames(
     path: Path, natoms: int, max_frames: int | None
 ) -> Iterable[tuple[np.ndarray, np.ndarray]]:
+    import numpy as np
+
     emitted = 0
     for set_directory in _set_directories(path):
-        coords = np.load(set_directory / "coord.npy", mmap_mode="r").reshape(
-            -1, natoms, 3
-        )
-        boxes = np.load(set_directory / "box.npy", mmap_mode="r").reshape(
-            -1, 3, 3
-        )
+        coords = np.load(set_directory / "coord.npy", mmap_mode="r")
+        boxes = np.load(set_directory / "box.npy", mmap_mode="r")
+        if (coords.shape[1:] not in ((natoms * 3,), (natoms, 3)) or not len(coords)
+                or boxes.shape[1:] not in ((9,), (3, 3))
+                or coords.dtype.kind not in "iuf" or boxes.dtype.kind not in "iuf"):
+            raise ValueError(f"invalid coord/box shape or type in {set_directory}")
+        coords = coords.reshape(-1, natoms, 3)
+        boxes = boxes.reshape(-1, 3, 3)
         if len(boxes) == 1 and len(coords) > 1:
             boxes = np.broadcast_to(boxes, (len(coords), 3, 3))
         if len(coords) != len(boxes):
@@ -191,6 +204,8 @@ def extract_system(
     angle_cutoff_deg: float = 150.0,
 ) -> dict[str, object]:
     """Extract O-H and hydrogen-bond features from one DeepMD NPY system."""
+    import numpy as np
+
     if max_frames is not None and max_frames <= 0:
         raise ValueError("max_frames must be positive")
     if oxygen_type == hydrogen_type:
@@ -198,10 +213,13 @@ def extract_system(
     output = Path(output)
     if output.suffix != ".npz":
         raise ValueError("output must have .npz suffix")
-    if output.exists() or output.with_suffix(".json").exists():
+    if any(p.exists() or p.is_symlink() for p in (output, output.with_suffix(".json"))):
         raise FileExistsError(output)
     path = path.resolve()
-    atom_types = np.loadtxt(path / "type.raw", dtype=int).reshape(-1)
+    tokens = (path / "type.raw").read_text().split()
+    if not tokens or any(not x.isascii() or not x.isdigit() for x in tokens):
+        raise ValueError("type.raw requires nonnegative integer indices")
+    atom_types = np.asarray(tokens, dtype=int)
     oxygen_indices = np.flatnonzero(atom_types == oxygen_type)
     hydrogen_indices = np.flatnonzero(atom_types == hydrogen_type)
     if oxygen_indices.size == 0 or hydrogen_indices.size == 0:
@@ -303,7 +321,7 @@ def extract_system(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    extract = subparsers.add_parser("extract")
+    extract = subparsers.add_parser("extract", prog="nnpgen analysis water-extract")
     extract.add_argument("--path", type=Path, required=True)
     extract.add_argument("--output", type=Path, required=True)
     extract.add_argument("--source-id", required=True)

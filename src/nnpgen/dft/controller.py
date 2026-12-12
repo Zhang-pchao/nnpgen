@@ -11,10 +11,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .pbs_template import vasp_module_setup
 from ..config import (
     DEFAULT_PLAN_ROOT,
     DEFAULT_REMOTE_HOST,
-    ELEMENT_ORDER,
     PROJECT_ROOT,
     RUN_ROOT,
     VASP15_INCAR_TEMPLATE,
@@ -26,8 +26,8 @@ from ..utils import abs_path, ensure_dir, read_json, write_json
 
 ALLOWED_11_ROOT = PROJECT_ROOT
 ALLOWED_15_ROOT = VASP15_ROOT
-ALLOWED_27_ROOT = Path(os.environ.get('NNPGEN_SLURM_ROOT', str(Path.cwd() / 'remote_slurm')))
-ALLOWED_27_USERS_ROOT = Path(os.environ.get('NNPGEN_SLURM_ALT_ROOT', str(Path.cwd() / 'remote_slurm_alt')))
+ALLOWED_27_ROOT = Path(os.environ.get('NNPGEN_SLURM_ROOT', str(PROJECT_ROOT / 'remote_slurm')))
+ALLOWED_27_USERS_ROOT = Path(os.environ.get('NNPGEN_SLURM_ALT_ROOT', str(PROJECT_ROOT / 'remote_slurm_alt')))
 ALLOWED_SLURM_ROOTS = (ALLOWED_27_ROOT, ALLOWED_27_USERS_ROOT)
 TEMPLATE_POTCAR_ORG_15 = VASP15_POTCAR_ORG_DIR
 TEMPLATE_INCAR_15 = VASP15_INCAR_TEMPLATE
@@ -51,7 +51,6 @@ DEFAULT_RUN_ROOT_15 = VASP15_RUN_ROOT / DEFAULT_JOB_NAME
 DEFAULT_RUN_ROOT_27 = ALLOWED_27_ROOT / 'run' / DEFAULT_JOB_NAME
 DEFAULT_RUN_ROOT_28 = ALLOWED_27_USERS_ROOT / 'run' / DEFAULT_JOB_NAME
 
-SUPPORTED_ELEMENTS = set(ELEMENT_ORDER)
 _PBS_POLICY = {}
 DEFAULT_SLURM_PARTITIONS = os.environ.get('NNPGEN_SLURM_PARTITIONS', '')
 DEFAULT_SLURM_PARTITION_CORES = os.environ.get('NNPGEN_SLURM_PARTITION_CORES', '')
@@ -218,7 +217,7 @@ def _parse_poscar_local(poscar_path):
     if len(elems) != len(counts):
         raise ValueError('POSCAR element/count mismatch: {0}'.format(poscar_path))
     for e in elems:
-        if e not in SUPPORTED_ELEMENTS:
+        if not re.fullmatch(r'[A-Z][a-z]?', e):
             raise ValueError('Unsupported element {0} in {1}'.format(e, poscar_path))
     return {'elements': elems, 'counts': counts, 'atom_count': sum(counts)}
 
@@ -507,7 +506,8 @@ def _build_run_slurm(task_dir, partition, cores, walltime, job_name, env_script,
         'ulimit -s unlimited\n'
         'ENV_SCRIPT={env_script}\n'
         '# shellcheck source=/dev/null\n'
-        'source \"$ENV_SCRIPT\"\n\n'
+        'if [ -n "$ENV_SCRIPT" ]; then source "$ENV_SCRIPT"; fi\n'
+        'VASP_STD_BIN="${{VASP_STD_BIN:-vasp_std}}"\n'
         'cd {task_dir}\n'
         'if [ -f tag_finished ]; then\n'
         '  exit 0\n'
@@ -531,7 +531,7 @@ def _build_run_slurm(task_dir, partition, cores, walltime, job_name, env_script,
         job=job_name,
         walltime=walltime,
         env_script=shlex.quote(env_script),
-        task_dir=task_dir,
+        task_dir=shlex.quote(task_dir),
     )
 
 
@@ -627,8 +627,8 @@ def _build_run_pbs(task_dir, queue, node, cores, walltime, job_name):
         '#PBS -N {job}\n'
         '#PBS -l nodes={node}:ppn={cores}\n'
         '#PBS -l walltime={walltime}\n\n'
-        'module load vasp/vasp.5.4.4.pl2\n\n'
-        'cd {task_dir}\n'
+        '{module_setup}'
+        'cd -- {task_dir} || exit 1\n'
         'ulimit -s unlimited\n'
         'export OMP_NUM_THREADS=1\n\n'
         'if [ -f tag_finished ]; then\n'
@@ -643,7 +643,8 @@ def _build_run_pbs(task_dir, queue, node, cores, walltime, job_name):
         '  touch tag_failed\n'
         'fi\n'
         'exit $rc\n'
-    ).format(queue=queue, job=job_name, node=node, cores=cores, walltime=walltime, task_dir=task_dir)
+    ).format(queue=queue, job=job_name, node=node, cores=cores, walltime=walltime,
+             module_setup=vasp_module_setup(), task_dir=shlex.quote(task_dir))
 
 
 def _count_statuses(entries):
@@ -1276,7 +1277,7 @@ def _run_one_cycle_slurm_dual(
             'stage1_task_name': c.get('stage1_task_name', ''),
             'target_task_dir_remote': target_task_dir_remote,
             'remote_host': target_host,
-            'target_server_label': '27' if target_host == host_27 else '28',
+            'target_server_label': 'slurm' if target_host == host_27 else 'slurm_alt',
             'status': 'selected',
             'selected_by_rule': True,
             'selection_rule_name': 'per-system-step',
@@ -1466,12 +1467,12 @@ def add_controller_arguments(parser):
     parser.add_argument('--slurm-partitions', default=DEFAULT_SLURM_PARTITIONS)
     parser.add_argument('--slurm-partition-cores', default=DEFAULT_SLURM_PARTITION_CORES)
     parser.add_argument('--slurm-pin-node', action='store_true')
-    parser.add_argument('--incar-template-27', default=DEFAULT_TEMPLATE_INCAR_27)
-    parser.add_argument('--potcar-source-27', default=DEFAULT_TEMPLATE_POTCAR_27)
-    parser.add_argument('--vasp-env-script-27', default=DEFAULT_VASP_ENV_SCRIPT_27)
-    parser.add_argument('--incar-template-28', default=DEFAULT_TEMPLATE_INCAR_28)
-    parser.add_argument('--potcar-source-28', default=DEFAULT_TEMPLATE_POTCAR_28)
-    parser.add_argument('--vasp-env-script-28', default=DEFAULT_VASP_ENV_SCRIPT_28)
+    parser.add_argument('--slurm-incar-template', '--incar-template-27', dest='incar_template_27', default=DEFAULT_TEMPLATE_INCAR_27)
+    parser.add_argument('--slurm-potcar-source', '--potcar-source-27', dest='potcar_source_27', default=DEFAULT_TEMPLATE_POTCAR_27)
+    parser.add_argument('--slurm-vasp-env-script', '--vasp-env-script-27', dest='vasp_env_script_27', default=DEFAULT_VASP_ENV_SCRIPT_27)
+    parser.add_argument('--slurm-alt-incar-template', '--incar-template-28', dest='incar_template_28', default=DEFAULT_TEMPLATE_INCAR_28)
+    parser.add_argument('--slurm-alt-potcar-source', '--potcar-source-28', dest='potcar_source_28', default=DEFAULT_TEMPLATE_POTCAR_28)
+    parser.add_argument('--slurm-alt-vasp-env-script', '--vasp-env-script-28', dest='vasp_env_script_28', default=DEFAULT_VASP_ENV_SCRIPT_28)
     parser.add_argument('--retry-failed', action='store_true')
     parser.add_argument('--no-submit', action='store_true')
     parser.add_argument('--continuous', action='store_true')

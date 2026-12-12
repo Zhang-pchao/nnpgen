@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from .pbs_template import check_task_name, positive_count, vasp_module_setup
 from ..config import (
     DEFAULT_REMOTE_HOST,
     ELEMENT_ORDER,
@@ -21,7 +22,7 @@ from ..config import (
     VASP15_RUN_ROOT,
     VASP15_SMOKE_ROOT,
 )
-from ..utils import abs_path, ensure_dir, read_json, slugify, write_json
+from ..utils import abs_path, ensure_dir, read_json, slugify, write_json, write_new_json
 
 
 ALLOWED_15_ROOT = VASP15_ROOT
@@ -29,10 +30,6 @@ ALLOWED_15_SMOKE = VASP15_SMOKE_ROOT
 ALLOWED_15_RUN = VASP15_RUN_ROOT
 TEMPLATE_INCAR_15 = VASP15_INCAR_TEMPLATE
 TEMPLATE_POTCAR_ORG_15 = VASP15_POTCAR_ORG_DIR
-TEMPLATE_VASP4_PBS_15 = VASP15_ROOT / 'template' / 'script' / 'vasp.pbs'
-TEMPLATE_VASPSP2DP_15 = VASP15_ROOT / 'template' / 'script' / 'vasp_sp2dpdata.py'
-
-SUPPORTED_ELEMENTS = list(ELEMENT_ORDER)
 LARGE_VASP_FILES = ['WAVECAR', 'CHGCAR', 'CHG', 'DOSCAR', 'PROCAR', 'EIGENVAL', 'REPORT', 'PCDAT', 'IBZKPT', 'XDATCAR']
 
 
@@ -91,22 +88,35 @@ def _read_poscar_info_local(poscar_path: Path) -> Dict:
         raise ValueError('Invalid POSCAR: {0}'.format(poscar_path))
     elements = lines[5].split()
     counts = [int(x) for x in lines[6].split()]
-    if len(elements) != len(counts):
-        raise ValueError('POSCAR element/count mismatch: {0}'.format(poscar_path))
-
-    for elem in elements:
-        if elem not in SUPPORTED_ELEMENTS:
-            raise ValueError('Unsupported element in POSCAR: {0} ({1})'.format(elem, poscar_path))
-
     natoms = sum(counts)
+    _composition_key(elements, counts, natoms)
     return {'elements': elements, 'counts': counts, 'natoms': natoms}
 
 
-def _group_key(elements: List[str], natoms: int, group_mode: str) -> str:
-    if group_mode == 'single':
-        return 'group_all'
-    key = 'comp_{0}_n{1}'.format('_'.join(elements), natoms)
-    return slugify(key).lower()
+def _composition_key(elements: List[str], atom_counts: List[int], natoms: int) -> str:
+    """One DP system has a single ordered type.raw, even for equal-sized cells."""
+    if (not isinstance(elements, list) or not elements
+            or any(not isinstance(e, str) or not re.fullmatch(r'[A-Z][a-z]?', e) for e in elements)
+            or len(set(elements)) != len(elements)):
+        raise ValueError(f'Expected unique ordered element symbols: {elements!r}')
+    if (not isinstance(atom_counts, list) or len(atom_counts) != len(elements)
+            or any(type(n) is not int or n <= 0 for n in atom_counts)
+            or type(natoms) is not int or sum(atom_counts) != natoms):
+        raise ValueError(f'Invalid atom_counts={atom_counts!r} for {elements!r} and natoms={natoms!r}')
+    composition = '_'.join(f'{e}{n}' for e, n in zip(elements, atom_counts))
+    return f'comp_{composition}_n{natoms}'.lower()
+
+
+def _conversion_units(rows: List[Tuple[str, Dict]]) -> OrderedDict:
+    units = OrderedDict()
+    for _, task in rows:
+        if task.get('status') != 'finished':
+            continue
+        group = str(task.get('group_name', 'group_unknown'))
+        composition = _composition_key(task.get('elements_order'), task.get('atom_counts'), task.get('natoms'))
+        unit = slugify(f'{group}_{composition}').lower()
+        units.setdefault(unit, []).append(task)
+    return units
 
 
 def _temp_file_with_text(text: str) -> Path:
@@ -252,7 +262,7 @@ def _build_run_task_script(execution_mode: str, mpirun_np: int) -> str:
         'MODE="${1:-' + execution_mode + '}"\n'
         'cd "$(dirname "$0")"\n'
         'if [ "$MODE" = "mock" ]; then\n'
-        '  natoms=$(awk "NR==7{sum=0; for(i=1;i<=NF;i++) sum+=\$i; print sum; exit}" POSCAR)\n'
+        '  natoms=$(awk "NR==7{sum=0; for(i=1;i<=NF;i++) sum+=\\$i; print sum; exit}" POSCAR)\n'
         '  cp POSCAR CONTCAR\n'
         '  {\n'
         '    echo "Mock OUTCAR"\n'
@@ -289,7 +299,7 @@ def _build_run_task_script(execution_mode: str, mpirun_np: int) -> str:
         '  echo "mock finished" > OSZICAR\n'
         '  exit 0\n'
         'fi\n'
-        'module load vasp/vasp.5.4.4.pl2\n'
+        + vasp_module_setup() +
         'export OMP_NUM_THREADS=1\n'
         'mpirun -np ${MPIRUN_NP:-' + str(mpirun_np) + '} vasp_std\n'
     )
@@ -311,7 +321,7 @@ def _build_group_pbs_script(
         '#PBS -l nodes=' + nodes_expr + '\n'
         '#PBS -l walltime=' + walltime + '\n\n'
         'set -euo pipefail\n'
-        'cd ' + group_dir + '\n'
+        'cd -- ' + shlex.quote(group_dir) + '\n'
         'export MPIRUN_NP=' + str(mpirun_np) + '\n'
         'RUN_MODE="' + run_mode + '"\n\n'
         'py_update() {\n'
@@ -340,7 +350,7 @@ def _build_group_pbs_script(
         'if [ -f group_info.json ]; then\n'
         '  py_update group_info.json running "${PBS_JOBID:-}"\n'
         'fi\n\n'
-        'for t in $(ls -d task_* 2>/dev/null | sort); do\n'
+        'for t in task_*; do\n'
         '  info="$t/task_info.json"\n'
         '  [ -f "$info" ] || continue\n'
         '  s=$(py_get_status "$info")\n'
@@ -386,17 +396,17 @@ def _patch_incar_text(template_text: str, ncore: int) -> str:
 def add_prepare_seq_pbs_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--manifest', required=True)
     parser.add_argument('--job-name', default='')
-    parser.add_argument('--target-root-15', default=str(ALLOWED_15_RUN))
-    parser.add_argument('--host-15', default=DEFAULT_REMOTE_HOST)
+    parser.add_argument('--target-root', '--target-root-15', dest='target_root_15', default=str(ALLOWED_15_RUN))
+    parser.add_argument('--remote-host', '--host-15', dest='host_15', default=DEFAULT_REMOTE_HOST)
     parser.add_argument('--group-mode', choices=['composition', 'single'], default='composition')
     parser.add_argument('--execution-mode', choices=['vasp', 'mock'], default='vasp')
-    parser.add_argument('--ncore', type=int, default=24)
+    parser.add_argument('--ncore', type=positive_count, required=True)
     parser.add_argument('--queue', required=True)
     parser.add_argument('--nodes-expr', required=True)
     parser.add_argument('--walltime', required=True)
-    parser.add_argument('--mpirun-np', type=int, default=24)
+    parser.add_argument('--mpirun-np', type=positive_count, required=True)
     parser.add_argument('--max-tasks', type=int, default=None)
-    parser.add_argument('--clean-target', action='store_true')
+    parser.add_argument('--clean-target', action='store_true', help='Move an existing run to a unique backup before preparing')
 
 
 def run_prepare_seq_pbs_from_manifest(args: argparse.Namespace) -> Path:
@@ -411,17 +421,12 @@ def run_prepare_seq_pbs_from_manifest(args: argparse.Namespace) -> Path:
         raise ValueError('No tasks found in manifest')
 
     job_name = args.job_name.strip() if args.job_name else str(manifest.get('job_name', '')).strip()
-    if not job_name:
-        raise ValueError('job_name is empty')
+    check_task_name(job_name)
 
     target_root_15 = Path(args.target_root_15)
     _assert_target_15(target_root_15, allow_smoke=True, allow_run=True)
 
     run_root_15 = str(target_root_15).rstrip('/') + '/' + job_name
-    if args.clean_target:
-        _ssh(args.host_15, 'rm -rf {0}'.format(shlex.quote(run_root_15)))
-    _ssh(args.host_15, 'mkdir -p {0}'.format(shlex.quote(run_root_15)))
-
     incar_template_local = _temp_file_with_text('')
     try:
         _scp_from_remote(args.host_15, str(TEMPLATE_INCAR_15), incar_template_local)
@@ -435,10 +440,31 @@ def run_prepare_seq_pbs_from_manifest(args: argparse.Namespace) -> Path:
     for i, task in enumerate(tasks, start=1):
         poscar_path_11 = Path(str(task.get('poscar_path_11', ''))).resolve()
         if not poscar_path_11.exists():
-            raise FileNotFoundError('Missing POSCAR on 11: {0}'.format(poscar_path_11))
+            raise FileNotFoundError('Missing local POSCAR: {0}'.format(poscar_path_11))
         pinfo = _read_poscar_info_local(poscar_path_11)
-        gk = _group_key(pinfo['elements'], pinfo['natoms'], args.group_mode)
+        gk = _composition_key(pinfo['elements'], pinfo['counts'], pinfo['natoms'])
         grouped.setdefault(gk, []).append((task, pinfo, poscar_path_11, i))
+
+    if args.group_mode == 'single':
+        if len(grouped) > 1:
+            raise ValueError('Mixed compositions require --group-mode composition')
+        grouped = OrderedDict([('group_all', next(iter(grouped.values())))])
+
+    if args.clean_target:
+        # Keep the previous run recoverable, including its inputs and outputs.
+        command = (
+            'set -e; root={0}; '
+            'if [ -e "$root" ] || [ -L "$root" ]; then '
+            'backup=$(mktemp -d "$root.backup.XXXXXXXX"); '
+            'mv -- "$root" "$backup/run"; echo "$backup/run"; fi'
+        ).format(shlex.quote(run_root_15))
+        backup = _ssh(args.host_15, command).strip()
+        if backup:
+            print('Previous run archived at ' + backup)
+    # Refuse to reuse stale output files or completion markers, even on concurrent prepares.
+    _ssh(args.host_15, 'mkdir -p -- {0} && mkdir -- {1}'.format(
+        shlex.quote(str(target_root_15)), shlex.quote(run_root_15),
+    ))
 
     group_records = []
     group_index = 0
@@ -448,7 +474,7 @@ def run_prepare_seq_pbs_from_manifest(args: argparse.Namespace) -> Path:
         group_name = 'group_{0:03d}_{1}'.format(group_index, group_key)
         group_name = slugify(group_name).lower()
         group_dir_15 = run_root_15 + '/' + group_name
-        _ssh(args.host_15, 'mkdir -p {0}'.format(shlex.quote(group_dir_15)))
+        _ssh(args.host_15, 'mkdir -- {0}'.format(shlex.quote(group_dir_15)))
 
         first_info = entries[0][1]
         elems = first_info['elements']
@@ -459,7 +485,7 @@ def run_prepare_seq_pbs_from_manifest(args: argparse.Namespace) -> Path:
             sub_idx += 1
             sub_name = 'task_{0:03d}'.format(sub_idx)
             sub_dir_15 = group_dir_15 + '/' + sub_name
-            _ssh(args.host_15, 'mkdir -p {0}'.format(shlex.quote(sub_dir_15)))
+            _ssh(args.host_15, 'mkdir -- {0}'.format(shlex.quote(sub_dir_15)))
 
             poscar_remote = sub_dir_15 + '/POSCAR'
             _scp_to_remote(poscar_path_11, args.host_15, poscar_remote)
@@ -519,6 +545,7 @@ def run_prepare_seq_pbs_from_manifest(args: argparse.Namespace) -> Path:
                 'potcar_path_15': potcar_remote,
                 'incar_path_15': incar_remote,
                 'elements_order': pinfo['elements'],
+                'atom_counts': pinfo['counts'],
                 'natoms': pinfo['natoms'],
                 'prepared_at': _now(),
             }
@@ -552,6 +579,7 @@ def run_prepare_seq_pbs_from_manifest(args: argparse.Namespace) -> Path:
             'mpirun_np': args.mpirun_np,
             'ncore': args.ncore,
             'elements_order': elems,
+            'atom_counts': first_info['counts'],
             'natoms': natoms,
             'task_count': len(entries),
             'updated_at': _now(),
@@ -577,8 +605,8 @@ def run_prepare_seq_pbs_from_manifest(args: argparse.Namespace) -> Path:
 
 
 def add_submit_pbs_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('--run-root-15', required=True)
-    parser.add_argument('--host-15', default=DEFAULT_REMOTE_HOST)
+    parser.add_argument('--run-root', '--run-root-15', dest='run_root_15', required=True)
+    parser.add_argument('--remote-host', '--host-15', dest='host_15', default=DEFAULT_REMOTE_HOST)
     parser.add_argument('--max-groups', type=int, default=None)
 
 
@@ -679,7 +707,7 @@ def _collect_task_infos_remote(host: str, run_root_15: str) -> List[Tuple[str, D
     return rows
 
 
-def run_status_pbs(run_root_15: str, host_15: str = '15') -> Dict[str, int]:
+def run_status_pbs(run_root_15: str, host_15: str = DEFAULT_REMOTE_HOST) -> Dict[str, int]:
     _assert_target_15(Path(run_root_15), allow_smoke=True, allow_run=True)
 
     rows = _collect_task_infos_remote(host_15, run_root_15)
@@ -748,9 +776,9 @@ def run_status_pbs(run_root_15: str, host_15: str = '15') -> Dict[str, int]:
 
 
 def add_collect_results_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('--run-root-15', required=True)
-    parser.add_argument('--host-15', default=DEFAULT_REMOTE_HOST)
-    parser.add_argument('--output-root-11', required=True)
+    parser.add_argument('--run-root', '--run-root-15', dest='run_root_15', required=True)
+    parser.add_argument('--remote-host', '--host-15', dest='host_15', default=DEFAULT_REMOTE_HOST)
+    parser.add_argument('--output-root', '--output-root-11', dest='output_root_11', required=True)
 
 
 def run_collect_results(args: argparse.Namespace) -> Path:
@@ -811,45 +839,36 @@ def run_collect_results(args: argparse.Namespace) -> Path:
 
 
 def _build_typemap(elements: List[str]) -> Dict[str, int]:
-    order = [e for e in SUPPORTED_ELEMENTS if e in elements]
+    order = [e for e in ELEMENT_ORDER if e in elements]
+    order.extend(sorted(set(elements) - set(order)))
     return {e: i for i, e in enumerate(order)}
 
 
-def _patch_vaspsp2dp_template(template_text: str, data_path: str, atom_num: int, typemap: Dict[str, int]) -> str:
-    text = template_text
-    text = re.sub(r'^path\s*=\s*.*$', 'path={0}'.format(repr(data_path)), text, flags=re.M)
-    text = re.sub(r'^atom_num\s*=\s*\d+\s*$', 'atom_num={0}'.format(int(atom_num)), text, flags=re.M)
-    text = re.sub(r'^tyep_map\s*=\s*\{.*\}\s*$', 'tyep_map={0}'.format(repr(typemap)), text, flags=re.M)
-    text = text.replace('os.makedirs(npy_fold,exist_ok=True)', 'if not os.path.exists(npy_fold):\n    os.makedirs(npy_fold)')
-    return text
-
-
 def add_convert_dataset_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('--run-root-15', required=True)
-    parser.add_argument('--host-15', default=DEFAULT_REMOTE_HOST)
-    parser.add_argument('--dataset-root-15', required=True)
-    parser.add_argument('--dataset-index-11', required=True)
+    parser.add_argument('--run-root', '--run-root-15', dest='run_root_15', required=True)
+    parser.add_argument('--remote-host', '--host-15', dest='host_15', default=DEFAULT_REMOTE_HOST)
+    parser.add_argument('--dataset-root', '--dataset-root-15', dest='dataset_root_15', required=True)
+    parser.add_argument('--dataset-index', '--dataset-index-11', dest='dataset_index_11', required=True)
     parser.add_argument('--cleanup-large', action='store_true')
+    parser.add_argument('--remote-python', default="python", help="Remote Python executable with NumPy installed.")
 
 
 def run_convert_dataset(args: argparse.Namespace) -> Path:
     _assert_target_15(Path(args.run_root_15), allow_smoke=True, allow_run=True)
     _assert_target_15(Path(args.dataset_root_15), allow_smoke=True, allow_run=True)
 
+    if not args.host_15 or not all(Path(path).is_absolute() for path in (args.run_root_15, args.dataset_root_15)):
+        raise ValueError("Specify a remote host and absolute run and dataset directories")
+    if Path(args.dataset_index_11).expanduser().is_symlink():
+        raise ValueError("dataset-index must be a new file")
     dataset_index_11 = abs_path(args.dataset_index_11)
+    if dataset_index_11.exists():
+        raise FileExistsError(f"choose a new dataset-index: {dataset_index_11}")
     _assert_under_project(dataset_index_11)
     ensure_dir(dataset_index_11.parent)
 
     rows = _collect_task_infos_remote(args.host_15, args.run_root_15)
-    by_unit = OrderedDict()
-    for _, ti in rows:
-        if ti.get('status') != 'finished':
-            continue
-        g = str(ti.get('group_name', 'group_unknown'))
-        elems = [str(x) for x in ti.get('elements_order', [])]
-        natoms = int(ti.get('natoms', 0))
-        unit = slugify('{0}_n{1}_{2}'.format(g, natoms, '_'.join(elems))).lower()
-        by_unit.setdefault(unit, []).append(ti)
+    by_unit = _conversion_units(rows)
 
     if not by_unit:
         manifest = {
@@ -860,79 +879,57 @@ def run_convert_dataset(args: argparse.Namespace) -> Path:
             'converted_groups': 0,
             'items': [],
         }
-        write_json(dataset_index_11, manifest)
+        write_new_json(dataset_index_11, manifest)
         print('No finished tasks for conversion')
         return dataset_index_11
 
-    template_local = _temp_file_with_text('')
-    try:
-        _scp_from_remote(args.host_15, str(TEMPLATE_VASPSP2DP_15), template_local)
-        template_text = template_local.read_text()
-    finally:
-        if template_local.exists():
-            template_local.unlink()
-
+    converter = Path(__file__).resolve().parents[1] / "dataset" / "vasp_sp2dpdata.py"
+    interpreter = getattr(args, "remote_python", "python")
     items = []
 
     for unit_name, tasks in by_unit.items():
         group_dir = str(tasks[0].get('group_dir_15'))
-        conv_dir = group_dir + '/_dp_convert_' + unit_name
+        run_root = Path(args.run_root_15)
+        if Path(group_dir).parent != run_root or Path(group_dir).name in ('', '.', '..'):
+            raise ValueError('Invalid group directory in remote task metadata')
+        for task in tasks:
+            task_path = Path(str(task.get('task_dir_15', '')))
+            if task_path.parent != Path(group_dir) or task_path.name in ('', '.', '..'):
+                raise ValueError('Invalid task directory in remote task metadata')
+        conv_dir = group_dir + '/_dp_convert_' + unit_name + '.XXXXXXXX'
         out_unit_dir = str(Path(args.dataset_root_15) / unit_name)
 
-        _ssh(args.host_15, 'rm -rf {0} && mkdir -p {0}'.format(shlex.quote(conv_dir)))
-        _ssh(args.host_15, 'mkdir -p {0}'.format(shlex.quote(out_unit_dir)))
+        conv_dir = _ssh(args.host_15, 'mktemp -d -- {0}'.format(shlex.quote(conv_dir))).strip()
+        if not conv_dir or Path(conv_dir).parent != Path(group_dir):
+            raise ValueError('Unexpected conversion directory')
 
-        copied_count = 0
-        for idx, ti in enumerate(tasks, start=1):
-            src_task_dir = str(ti.get('task_dir_15'))
-            outcar_remote = src_task_dir + '/OUTCAR'
-            poscar_remote = src_task_dir + '/POSCAR'
-            if not _remote_exists(args.host_15, outcar_remote):
-                continue
-            if not _remote_exists(args.host_15, poscar_remote):
-                continue
-
-            copied_count += 1
-            dst_idx_dir = conv_dir + '/{0}'.format(copied_count)
-            _ssh(args.host_15, 'mkdir -p {0}'.format(shlex.quote(dst_idx_dir)))
-            _ssh(
-                args.host_15,
-                'cp {0} {1}/POSCAR && cp {2} {1}/OUTCAR'.format(
-                    shlex.quote(poscar_remote),
-                    shlex.quote(dst_idx_dir),
-                    shlex.quote(outcar_remote),
-                ),
-            )
-
-        if copied_count == 0:
-            continue
-
-        first_poscar = Path(str(tasks[0].get('poscar_path_11', '')))
-        pinfo = _read_poscar_info_local(first_poscar)
-        typemap = _build_typemap(pinfo['elements'])
-        patched_script = _patch_vaspsp2dp_template(template_text, conv_dir, pinfo['natoms'], typemap)
-
-        patched_local = _temp_file_with_text(patched_script)
+        # Use a unique set of links to avoid copying every OUTCAR. The bundled
+        # converter stages a complete output group without relying on a site script.
+        first = tasks[0]
+        script = conv_dir + "/convert.py"
+        scratch = shlex.quote(conv_dir)
         try:
-            _scp_to_remote(patched_local, args.host_15, conv_dir + '/VASPsp2dpdata.py')
+            for idx, ti in enumerate(tasks, start=1):
+                src = str(ti["task_dir_15"])
+                dst = f"{conv_dir}/frame_{idx:08d}"
+                header = _ssh(
+                    args.host_15,
+                    f"set -e; ln -s -- {shlex.quote(src)} {shlex.quote(dst)}; "
+                    f"sed -n '6,7p' {shlex.quote(dst)}/POSCAR",
+                ).splitlines()
+                if (len(header) != 2 or header[0].split() != ti['elements_order']
+                        or [int(n) for n in header[1].split()] != ti['atom_counts']):
+                    raise ValueError(f'POSCAR composition disagrees with task metadata: {src}')
+            _scp_to_remote(converter, args.host_15, script)
+            command = shlex.join([
+                interpreter, script, "--input-root", conv_dir, "--frame-glob", "frame_*",
+                "--output-dir", out_unit_dir, "--type-order", ",".join(_build_typemap(first["elements_order"])),
+            ])
+            result = json.loads(_ssh(args.host_15, command))
+            if result.get("frames_converted") != len(tasks) or result.get("group_count") != 1:
+                raise ValueError(f"Incomplete conversion for {unit_name}")
         finally:
-            if patched_local.exists():
-                patched_local.unlink()
-
-        _ssh(args.host_15, 'cd {0} && python VASPsp2dpdata.py'.format(shlex.quote(conv_dir)))
-
-        _ssh(
-            args.host_15,
-            'cp {0}/energy.raw {1}/energy.raw; '
-            'cp {0}/box.raw {1}/box.raw; '
-            'cp {0}/coord.raw {1}/coord.raw; '
-            'cp {0}/force.raw {1}/force.raw; '
-            'cp {0}/virial.raw {1}/virial.raw; '
-            'cp {0}/type.raw {1}/type.raw; '
-            'cp {0}/type_map.raw {1}/type_map.raw; '
-            'mkdir -p {1}/set.000; '
-            'cp {0}/set.000/*.npy {1}/set.000/'.format(shlex.quote(conv_dir), shlex.quote(out_unit_dir)),
-        )
+            _ssh(args.host_15, f"set -e; rm -f -- {scratch}/frame_* {scratch}/convert.py; rmdir -- {scratch}")
 
         if args.cleanup_large:
             for ti in tasks:
@@ -944,7 +941,10 @@ def run_convert_dataset(args: argparse.Namespace) -> Path:
             {
                 'group_name': str(tasks[0].get('group_name', 'group_unknown')),
                 'unit_name': unit_name,
-                'task_count': copied_count,
+                'elements_order': first['elements_order'],
+                'atom_counts': first['atom_counts'],
+                'natoms': first['natoms'],
+                'task_count': len(tasks),
                 'dataset_group_dir_15': out_unit_dir,
                 'example_files': [
                     out_unit_dir + '/energy.raw',
@@ -962,7 +962,7 @@ def run_convert_dataset(args: argparse.Namespace) -> Path:
         'converted_groups': len(items),
         'items': items,
     }
-    write_json(dataset_index_11, manifest)
+    write_new_json(dataset_index_11, manifest)
     print('Converted dataset groups: {0} dataset_root_15={1}'.format(len(items), args.dataset_root_15))
     return dataset_index_11
 

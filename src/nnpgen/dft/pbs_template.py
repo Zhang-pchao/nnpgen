@@ -1,8 +1,30 @@
+import os
 import re
+import shlex
 from pathlib import Path
 from typing import Dict, Optional
 
 from ..utils import read_text
+
+
+def vasp_module_setup() -> str:
+    """Use PATH by default. A module name may be supplied when rendering jobs."""
+    name = os.environ.get('NNPGEN_VASP_MODULE', '').strip()
+    if not name:
+        return ''
+    return 'module load ' + shlex.quote(name) + ' || exit 1\n'
+
+
+def positive_count(value: str) -> int:
+    count = int(value)
+    if count <= 0:
+        raise ValueError('Resource count must be positive')
+    return count
+
+
+def check_task_name(value: str) -> None:
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', value):
+        raise ValueError(f'Invalid job or task name: {value!r}')
 
 
 def parse_pbs_template(pbs_template_path: Path) -> Dict:

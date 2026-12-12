@@ -9,10 +9,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from .pbs_template import positive_count, vasp_module_setup
 from ..config import (
     DEFAULT_PLAN_ROOT,
     DEFAULT_REMOTE_HOST,
-    ELEMENT_ORDER,
     PROJECT_ROOT,
     RUN_ROOT,
     VASP15_INCAR_TEMPLATE,
@@ -32,7 +32,6 @@ STAGE1_DEFAULT_MANIFEST = DEFAULT_PLAN_ROOT / 'stage1_manifest.json'
 STAGE2_DEFAULT_MANIFEST = DEFAULT_PLAN_ROOT / 'stage2_dft_manifest.json'
 STAGE2_DEFAULT_RUN_ROOT_15 = VASP15_RUN_ROOT / 'stage2_dft'
 
-SUPPORTED_ELEMENTS = set(ELEMENT_ORDER)
 
 
 def _now() -> str:
@@ -140,7 +139,7 @@ def _parse_poscar_local(poscar_path: Path) -> Dict:
     if len(elems) != len(counts):
         raise ValueError('POSCAR element/count mismatch: {0}'.format(poscar_path))
     for e in elems:
-        if e not in SUPPORTED_ELEMENTS:
+        if not re.fullmatch(r'[A-Z][a-z]?', e):
             raise ValueError('Unsupported element {0} in {1}'.format(e, poscar_path))
     comp = {e: c for e, c in zip(elems, counts)}
     return {'elements': elems, 'counts': counts, 'atom_count': sum(counts), 'composition': comp}
@@ -276,7 +275,7 @@ def _load_stage2_manifest(manifest_path: Path) -> Dict:
 def add_stage2_select_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--stage1-manifest', default=str(STAGE1_DEFAULT_MANIFEST))
     parser.add_argument('--stage2-manifest', default=str(STAGE2_DEFAULT_MANIFEST))
-    parser.add_argument('--target-root-15', default=str(STAGE2_DEFAULT_RUN_ROOT_15))
+    parser.add_argument('--target-root', '--target-root-15', dest='target_root_15', default=str(STAGE2_DEFAULT_RUN_ROOT_15))
     parser.add_argument('--n-select', type=int, default=4)
 
 
@@ -336,11 +335,11 @@ def run_stage2_select(args: argparse.Namespace) -> Path:
 
 def add_stage2_prepare_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--stage2-manifest', default=str(STAGE2_DEFAULT_MANIFEST))
-    parser.add_argument('--host-15', default=DEFAULT_REMOTE_HOST)
+    parser.add_argument('--remote-host', '--host-15', dest='host_15', default=DEFAULT_REMOTE_HOST)
     parser.add_argument('--queue', required=True)
-    parser.add_argument('--node-list', default='node41,node42,node43')
-    parser.add_argument('--ppn', type=int, required=True)
-    parser.add_argument('--ncore', type=int, required=True)
+    parser.add_argument('--node-list', required=True, help='Comma-separated PBS node names')
+    parser.add_argument('--ppn', type=positive_count, required=True)
+    parser.add_argument('--ncore', type=positive_count, required=True)
     parser.add_argument('--walltime', required=True)
 
 
@@ -351,8 +350,8 @@ def _build_run_pbs(task_name: str, task_dir: str, queue: str, node: str, ppn: in
         '#PBS -N {job}\n'
         '#PBS -l nodes={node}:ppn={ppn}\n'
         '#PBS -l walltime={walltime}\n\n'
-        'module load vasp/vasp.5.4.4.pl2\n\n'
-        'cd {task_dir}\n'
+        '{module_setup}'
+        'cd -- {task_dir} || exit 1\n'
         'ulimit -s unlimited\n'
         'export OMP_NUM_THREADS=1\n\n'
         'if [ -f tag_finished ]; then\n'
@@ -367,7 +366,8 @@ def _build_run_pbs(task_name: str, task_dir: str, queue: str, node: str, ppn: in
         '  touch tag_failed\n'
         'fi\n'
         'exit "$rc"\n'
-    ).format(queue=queue, job=task_name, node=node, ppn=ppn, walltime=walltime, task_dir=task_dir)
+    ).format(queue=queue, job=task_name, node=node, ppn=ppn, walltime=walltime,
+             module_setup=vasp_module_setup(), task_dir=shlex.quote(task_dir))
 
 
 def run_stage2_prepare(args: argparse.Namespace) -> Path:
@@ -377,7 +377,7 @@ def run_stage2_prepare(args: argparse.Namespace) -> Path:
 
     node_list = [x.strip() for x in str(args.node_list).split(',') if x.strip()]
     if not node_list:
-        node_list = ['node41', 'node42', 'node43']
+        raise ValueError('--node-list must specify at least one node')
 
     incar_template_text = _load_incar_template(args.host_15, str(TEMPLATE_INCAR_15))
 
@@ -465,7 +465,7 @@ def run_stage2_prepare(args: argparse.Namespace) -> Path:
 
 def add_stage2_submit_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--stage2-manifest', default=str(STAGE2_DEFAULT_MANIFEST))
-    parser.add_argument('--host-15', default=DEFAULT_REMOTE_HOST)
+    parser.add_argument('--remote-host', '--host-15', dest='host_15', default=DEFAULT_REMOTE_HOST)
     parser.add_argument('--retry-failed', action='store_true')
 
 
@@ -545,8 +545,8 @@ def run_stage2_submit(args: argparse.Namespace) -> List[str]:
 
 
 def add_stage2_status_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('--run-root-15', required=True)
-    parser.add_argument('--host-15', default=DEFAULT_REMOTE_HOST)
+    parser.add_argument('--run-root', '--run-root-15', dest='run_root_15', required=True)
+    parser.add_argument('--remote-host', '--host-15', dest='host_15', default=DEFAULT_REMOTE_HOST)
 
 
 def run_stage2_status(args: argparse.Namespace) -> Dict[str, int]:

@@ -1,12 +1,9 @@
 #!/bin/bash
 #SBATCH -N 1
-#SBATCH -n 4
+#SBATCH -n 1
 #SBATCH --cpus-per-task=1
-#SBATCH --partition=standard
-#SBATCH --qos=normal
-#SBATCH -t 24:00:00
-#SBATCH --gpus-per-node=3090:1
-#SBATCH -J s5_dpa3_predict
+#SBATCH -J nnpgen_predict
+# Pass partition, account, GPU resources and walltime with sbatch as needed.
 #SBATCH -o stage5_predict.%j.out
 #SBATCH -e stage5_predict.%j.err
 
@@ -22,8 +19,8 @@ BATCH_SIZE="${BATCH_SIZE:-8}"
 DP2XYZ="${DP2XYZ:-1}"
 CONDA_ENV="${CONDA_ENV:-${NNPGEN_CONDA_ENV:-}}"
 
-module load conda
 if [ -n "$CONDA_ENV" ]; then
+  eval "$(conda shell.bash hook)"
   conda activate "$CONDA_ENV"
 fi
 

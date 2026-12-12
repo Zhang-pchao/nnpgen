@@ -13,11 +13,12 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
-from ..dataset.manifest import discover_groups, manifest_sha256, read_manifest
+from ..dataset.manifest import _read_type_metadata, discover_groups, manifest_sha256, read_manifest
 from ..utils import write_json
 
 
@@ -39,6 +40,10 @@ class SystemSpec:
     path: Path
     block: str
     label: str
+    type_sha256: str = ""
+    type_map_sha256: str = ""
+    frames: int = 0
+    natoms: int = 0
 
 
 @dataclass
@@ -66,6 +71,8 @@ class ErrorAccumulator:
         virial_true: Optional[np.ndarray] = None,
         virial_pred: Optional[np.ndarray] = None,
     ) -> None:
+        import numpy as np
+
         energy_error = np.asarray(energy_pred, dtype=float).reshape(-1) - np.asarray(energy_true, dtype=float).reshape(-1)
         force_error = np.asarray(force_pred, dtype=float).reshape(-1) - np.asarray(force_true, dtype=float).reshape(-1)
         energy_per_atom = energy_error / int(natoms)
@@ -145,6 +152,10 @@ def _load_system_specs(dataset_root: Optional[Path], manifest: Optional[Path]) -
                 path=Path(row["system_path"]),
                 block=str(row.get("block", "") or "unknown"),
                 label=str(row.get("label", "")),
+                type_sha256=row.get("type_sha256", ""),
+                type_map_sha256=row.get("type_map_sha256", ""),
+                frames=int(row.get("frames") or 0),
+                natoms=int(row.get("natoms") or 0),
             )
             for row in rows
         ]
@@ -160,13 +171,17 @@ def _load_system_specs(dataset_root: Optional[Path], manifest: Optional[Path]) -
     return specs
 
 
-def _load_type_info(dataset_dir: Path, model_type_map: Sequence[str]) -> Tuple[int, np.ndarray, List[str]]:
-    type_map = [line.strip() for line in (dataset_dir / "type_map.raw").read_text(encoding="utf-8").splitlines() if line.strip()]
-    raw = np.loadtxt(str(dataset_dir / "type.raw"), dtype=int, ndmin=1).reshape(-1)
-    if not type_map or len(type_map) != len(set(type_map)):
-        raise ValueError(f"invalid type_map.raw: {dataset_dir}")
-    if raw.size == 0 or int(raw.min()) < 0 or int(raw.max()) >= len(type_map):
-        raise ValueError(f"type.raw index out of range: {dataset_dir}")
+def _load_type_info(dataset_dir: Path, model_type_map: Sequence[str], spec: Optional[SystemSpec] = None) -> Tuple[int, np.ndarray, List[str]]:
+    import numpy as np
+
+    if (dataset_dir / "nopbc").exists():
+        raise ValueError(f"periodic benchmark requires a periodic dataset: {dataset_dir}")
+    info = _read_type_metadata(dataset_dir)
+    type_map, raw = info["type_map"], info["types"]
+    if spec is not None:
+        for key in ("natoms", "type_sha256", "type_map_sha256"):
+            if getattr(spec, key) and getattr(spec, key) != info[key]:
+                raise ValueError(f"manifest {key} mismatch: {dataset_dir}")
     model_index = {name: index for index, name in enumerate(model_type_map)}
     species = [type_map[int(index)] for index in raw]
     missing = sorted({name for name in species if name not in model_index})
@@ -176,12 +191,18 @@ def _load_type_info(dataset_dir: Path, model_type_map: Sequence[str]) -> Tuple[i
 
 
 def _load_set(set_dir: Path, natoms: int) -> Dict[str, np.ndarray]:
+    import numpy as np
+
+    if (set_dir / "real_atom_types.npy").exists():
+        raise ValueError(f"benchmark requires fixed atom types: {set_dir}")
     arrays: Dict[str, np.ndarray] = {}
     for name in ("coord", "box", "energy", "force"):
         path = set_dir / f"{name}.npy"
         if not path.is_file():
             raise ValueError(f"missing {path.name}: {set_dir}")
         arrays[name] = np.load(str(path), mmap_mode="r", allow_pickle=False)
+    if any(not a.ndim or a.dtype.kind not in "iuf" for a in arrays.values()):
+        raise ValueError(f"expected numeric arrays with a frame dimension: {set_dir}")
     frames = int(arrays["energy"].shape[0])
     if frames <= 0 or any(int(array.shape[0]) != frames for array in arrays.values()):
         raise ValueError(f"inconsistent or empty arrays: {set_dir}")
@@ -192,7 +213,7 @@ def _load_set(set_dir: Path, natoms: int) -> Dict[str, np.ndarray]:
     virial_path = set_dir / "virial.npy"
     if virial_path.is_file():
         virial = np.load(str(virial_path), mmap_mode="r", allow_pickle=False)
-        if int(virial.shape[0]) != frames:
+        if not virial.ndim or virial.dtype.kind not in "iuf" or int(virial.shape[0]) != frames:
             raise ValueError(f"virial frame mismatch: {set_dir}")
         arrays["virial"] = virial.reshape(frames, 9)
     return arrays
@@ -228,6 +249,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def run(args: argparse.Namespace) -> Dict[str, Any]:
+    import numpy as np
+
     dataset_root = Path(args.dataset_root).expanduser().resolve() if args.dataset_root else None
     manifest = Path(args.manifest).expanduser().resolve() if args.manifest else None
     model_path = Path(args.model).expanduser().resolve()
@@ -245,7 +268,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError("dataset and frame limits must be non-negative")
     output_root.mkdir(parents=True, exist_ok=True)
     output_paths = [output_root / name for name in ("summary.json", "per_system.csv", "per_family.csv", "benchmark_arrays.npz")]
-    if any(path.exists() for path in output_paths):
+    if any(path.exists() or path.is_symlink() for path in output_paths):
         raise FileExistsError(f"refusing existing benchmark outputs in: {output_root}")
 
     import deepmd
@@ -280,8 +303,10 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
     }
 
     for spec in specs:
+        # Do not retain arrays from a partially evaluated, rejected system.
+        starts = {key: len(chunks) for key, chunks in array_chunks.items()}
         try:
-            natoms, atom_types, dataset_type_map = _load_type_info(spec.path, model_type_map)
+            natoms, atom_types, dataset_type_map = _load_type_info(spec.path, model_type_map, spec)
             set_dirs = sorted(path for path in spec.path.glob("set.*") if path.is_dir())
             if not set_dirs:
                 raise ValueError(f"no set.* directories: {spec.path}")
@@ -298,6 +323,8 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                     stop = min(start + batch_frames, frame_count)
                     coord = np.asarray(arrays["coord"][start:stop], dtype=np.float64)
                     box = np.asarray(arrays["box"][start:stop], dtype=np.float64)
+                    if not all(np.isfinite(array[start:stop]).all() for array in arrays.values()):
+                        raise ValueError(f"input contains NaN/Inf: {spec.path}")
                     tick = time.perf_counter()
                     output = dp.eval(coord, box, atom_types)
                     inference_seconds += time.perf_counter() - tick
@@ -307,10 +334,6 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                     energy_true = np.asarray(arrays["energy"][start:stop], dtype=float).reshape(stop - start)
                     force_true = np.asarray(arrays["force"][start:stop], dtype=float).reshape(stop - start, natoms * 3)
                     virial_true = np.asarray(arrays["virial"][start:stop], dtype=float) if "virial" in arrays else None
-                    if not np.isfinite(coord).all() or not np.isfinite(box).all() or not np.isfinite(energy_true).all() or not np.isfinite(force_true).all():
-                        raise ValueError(f"input contains NaN/Inf: {spec.path}")
-                    if virial_true is not None and not np.isfinite(virial_true).all():
-                        raise ValueError(f"virial contains NaN/Inf: {spec.path}")
                     if not np.isfinite(energy_pred).all() or not np.isfinite(force_pred).all() or not np.isfinite(virial_pred).all():
                         raise ValueError(f"prediction contains NaN/Inf: {spec.path}")
                     system_accumulator.update(
@@ -335,6 +358,8 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                     remaining -= frame_count
                     if remaining <= 0:
                         break
+            if spec.frames and not args.max_frames_per_dataset and system_accumulator.frames != spec.frames:
+                raise ValueError(f"manifest frame count mismatch: {spec.path}")
             if system_accumulator.frames <= 0:
                 raise ValueError(f"no frames evaluated: {spec.path}")
             system_accumulator.systems = 1
@@ -361,6 +386,8 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 }
             )
         except Exception as exc:
+            for key, chunks in array_chunks.items():
+                del chunks[starts[key]:]
             errors.append({"system_path": str(spec.path), "error": str(exc)})
             if not args.continue_on_error:
                 break

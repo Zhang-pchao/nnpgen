@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import math
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -28,15 +29,28 @@ def _metrics(values) -> Dict[str, float]:
 def _load_types(root: Path, natoms: int) -> Tuple[List[str], List[str]]:
     type_path = root / "type.raw"
     map_path = root / "type_map.raw"
-    if not type_path.is_file() or not map_path.is_file():
-        return ["X"] * natoms, ["X"]
-    type_map = map_path.read_text(encoding="utf-8").split()
-    type_indices = [int(value) for value in type_path.read_text(encoding="utf-8").split()]
-    if len(type_indices) != natoms:
-        raise ValueError("type.raw atom count does not match force.npy: {0}".format(root))
-    if not type_map or any(value < 0 or value >= len(type_map) for value in type_indices):
-        raise ValueError("invalid type metadata: {0}".format(root))
-    return [type_map[value] for value in type_indices], type_map
+    if not type_path.is_file():
+        if map_path.is_file():
+            raise ValueError(f"type_map.raw without type.raw in {root}")
+        return ["X"] * natoms, []
+    indices = [int(value) for value in type_path.read_text(encoding="utf-8").split()]
+    if len(indices) != natoms or min(indices) < 0:
+        raise ValueError(f"invalid atom count or negative index in {type_path}")
+    if not map_path.is_file():
+        return [f"type_{index}" for index in indices], []
+    names = map_path.read_text(encoding="utf-8").split()
+    if len(names) != len(set(names)) or max(indices) >= len(names):
+        raise ValueError(f"duplicate or missing element names in {map_path}")
+    return [names[index] for index in indices], names
+
+
+def _read_array(path: Path):
+    import numpy as np
+
+    array = np.load(path, mmap_mode="r", allow_pickle=False)
+    if array.dtype.kind not in "fiu" or not array.size or not np.isfinite(array).all():
+        raise ValueError(f"expected a nonempty, finite real array in {path}")
+    return array
 
 
 def _load_dataset(root: Path) -> Dict[str, object]:
@@ -45,30 +59,75 @@ def _load_dataset(root: Path) -> Dict[str, object]:
     root = Path(root).expanduser().resolve()
     sets = sorted(p for p in root.glob("set.*") if p.is_dir())
     if len(sets) != 1:
-        raise ValueError("compare-labels currently requires exactly one set; merge selected frames explicitly")
-    set_dir = sets[0]
-    energy_path = set_dir / "energy.npy"
-    force_path = set_dir / "force.npy"
-    if not energy_path.is_file() or not force_path.is_file():
-        raise ValueError("dataset lacks set.000/energy.npy or force.npy: {0}".format(root))
-    energy = np.asarray(np.load(str(energy_path)), dtype=float).reshape(-1)
-    force_raw = np.asarray(np.load(str(force_path)), dtype=float)
-    if force_raw.ndim < 2 or force_raw.shape[0] != energy.size:
-        raise ValueError("energy and force frame counts differ: {0}".format(root))
-    force = force_raw.reshape(energy.size, -1)
-    if force.shape[1] % 3:
-        raise ValueError("force component count is not divisible by three: {0}".format(root))
-    if not energy.size or not np.isfinite(energy).all() or not np.isfinite(force).all():
-        raise ValueError("labels must be nonempty and finite")
-    natoms = force.shape[1] // 3
+        raise ValueError(f"expected exactly one set.* directory in {root}, found {len(sets)}")
+    source = sets[0]
+    if (source / "real_atom_types.npy").exists():
+        raise ValueError(f"mixed-type labels require a fixed-order export before comparison: {source}")
+    energy = _read_array(source / "energy.npy")
+    if energy.ndim != 1 and not (energy.ndim == 2 and energy.shape[1] == 1):
+        raise ValueError(f"expected one energy per frame in {source}, found {energy.shape}")
+    frames = energy.size
+    force = _read_array(source / "force.npy")
+    if (force.ndim not in (2, 3) or force.shape[0] != frames or force.shape[-1] % 3
+            or (force.ndim == 3 and force.shape[-1] != 3)):
+        raise ValueError(f"expected forces with shape ({frames}, 3*N) or ({frames}, N, 3) in {source}")
+    force = np.asarray(force, dtype=float).reshape(frames, -1, 3)
+    natoms = force.shape[1]
     elements, type_map = _load_types(root, natoms)
-    return {
+    result = {
         "root": root,
-        "energy": energy,
-        "force": force.reshape(energy.size, natoms, 3),
+        "set": source.name,
+        "energy": np.asarray(energy, dtype=float).reshape(frames),
+        "force": force,
         "natoms": natoms,
         "elements": elements,
         "type_map": type_map,
+    }
+    if (source / "coord.npy").is_file():
+        coord = _read_array(source / "coord.npy")
+        if coord.shape not in ((frames, natoms * 3), force.shape):
+            raise ValueError(f"coord.npy shape {coord.shape} does not match forces in {source}")
+        result["coord"] = coord.reshape(force.shape)
+    if (source / "box.npy").is_file():
+        box = _read_array(source / "box.npy")
+        if box.shape not in ((9,), (3, 3), (1, 9), (1, 3, 3), (frames, 9), (frames, 3, 3)):
+            raise ValueError(f"expected a single cell or one cell per frame in {source}, found {box.shape}")
+        result["box"] = np.broadcast_to(box.reshape(-1, 3, 3), (frames, 3, 3))
+    return result
+
+
+def _check_alignment(reference, prediction, atol, require_geometry):
+    import numpy as np
+
+    if not math.isfinite(atol) or atol < 0:
+        raise ValueError("geometry-atol must be finite and non-negative")
+    checked, unverified, differences = [], [], {}
+    if reference["type_map"] and prediction["type_map"]:
+        checked.append("elements")
+    else:
+        unverified.append("elements")
+    for field in ("coord", "box"):
+        if field not in reference or field not in prediction:
+            unverified.append(field)
+            if require_geometry:
+                raise ValueError(f"--require-geometry needs {field}.npy in both datasets")
+            continue
+        delta = np.abs(np.subtract(reference[field], prediction[field], dtype=float))
+        frame = int(delta.reshape(delta.shape[0], -1).max(axis=1).argmax())
+        maximum = float(delta[frame].max())
+        if maximum > atol:
+            raise ValueError(
+                f"{field}.npy mismatch at frame {frame} (zero-based): maximum difference "
+                f"{maximum:.8g} angstrom exceeds {atol:.8g}. Check frame order, atom order and wrapping."
+            )
+        checked.append(field)
+        differences[field] = maximum
+    return {
+        "checked": checked,
+        "unverified": unverified,
+        "geometry_atol_A": atol,
+        "max_abs_difference_A": differences,
+        "method": "Index-wise comparison in Cartesian coordinates. No reordering or periodic wrapping.",
     }
 
 
@@ -86,11 +145,17 @@ def compare_label_datasets(
     reference_name: str = "reference",
     prediction_name: str = "prediction",
     plot: bool = False,
+    *,
+    geometry_atol: float = 1e-6,
+    require_geometry: bool = False,
 ) -> Dict[str, object]:
     """Compare raw and zero-aligned energies plus force components and vectors."""
 
     import numpy as np
 
+    output_dir = Path(output_dir).expanduser().absolute()
+    if output_dir.exists() or output_dir.is_symlink():
+        raise FileExistsError(f"choose a new comparison directory: {output_dir}")
     reference = _load_dataset(reference_root)
     prediction = _load_dataset(prediction_root)
     if reference["natoms"] != prediction["natoms"]:
@@ -104,6 +169,7 @@ def compare_label_datasets(
     if ref_energy.shape != pred_energy.shape or ref_force.shape != pred_force.shape:
         raise ValueError("reference and prediction array shapes differ")
 
+    alignment = _check_alignment(reference, prediction, geometry_atol, require_geometry)
     natoms = int(reference["natoms"])
     raw_energy_error = pred_energy - ref_energy
     mean_offset = float(np.mean(raw_energy_error))
@@ -121,8 +187,9 @@ def compare_label_datasets(
 
     result: Dict[str, object] = {
         "schema": "nnpgen.label-comparison.v1",
-        "reference": {"name": reference_name, "root": str(reference["root"])},
-        "prediction": {"name": prediction_name, "root": str(prediction["root"])},
+        "alignment": alignment,
+        "reference": {"name": reference_name, "root": str(reference["root"]), "set": reference["set"]},
+        "prediction": {"name": prediction_name, "root": str(prediction["root"]), "set": prediction["set"]},
         "frames": int(ref_energy.size),
         "natoms": natoms,
         "energy": {
@@ -144,8 +211,6 @@ def compare_label_datasets(
             **_metrics(force_error[:, indices, :]),
         }
 
-    output_dir = Path(output_dir).expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
     frame_rows: List[Dict[str, object]] = []
     for index in range(ref_energy.size):
         per_frame_force = _metrics(force_error[index])
@@ -162,15 +227,27 @@ def compare_label_datasets(
                 "force_component_max_abs_eV_per_A": "{0:.16g}".format(per_frame_force["max_abs"]),
             }
         )
-    _write_tsv(output_dir / "frame_metrics.tsv", frame_rows, list(frame_rows[0]))
-    (output_dir / "metrics.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    contents = json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_dir.parent) as tmp:
+        stage = Path(tmp) / "report"
+        stage.mkdir()
+        _write_tsv(stage / "frame_metrics.tsv", frame_rows, list(frame_rows[0]))
+        (stage / "metrics.json").write_text(contents, encoding="utf-8")
+        if plot:
+            _plot_parity(stage, ref_energy, pred_energy, ref_force, pred_force, reference_name, prediction_name)
+        stage.rename(output_dir)
+    return result
 
-    if plot:
-        try:
-            import matplotlib.pyplot as plt
-        except ImportError as exc:
-            raise RuntimeError("plotting requires matplotlib") from exc
-        fig, axes = plt.subplots(1, 2, figsize=(11, 5))
+
+def _plot_parity(output_dir, ref_energy, pred_energy, ref_force, pred_force, reference_name, prediction_name):
+    import numpy as np
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        raise RuntimeError("plotting requires the nnpgen[plot] extra") from exc
+    fig, axes = plt.subplots(1, 2, figsize=(11, 5))
+    try:
         ref_relative = ref_energy - ref_energy[0]
         pred_relative = pred_energy - pred_energy[0]
         energy_min = float(min(np.min(ref_relative), np.min(pred_relative)))
@@ -190,16 +267,20 @@ def compare_label_datasets(
         axes[1].set_ylabel("{0} force (eV/angstrom)".format(prediction_name))
         fig.tight_layout()
         fig.savefig(str(output_dir / "energy_force_parity.png"), dpi=300)
+    finally:
         plt.close(fig)
-    return result
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--reference-root", type=Path, required=True, help="Reference DP NPY dataset.")
     parser.add_argument("--prediction-root", type=Path, required=True, help="Prediction DP NPY dataset.")
-    parser.add_argument("--output-dir", type=Path, required=True, help="Comparison report directory.")
+    parser.add_argument("--output-dir", type=Path, required=True, help="New comparison report directory.")
     parser.add_argument("--reference-name", default="reference")
     parser.add_argument("--prediction-name", default="prediction")
+    parser.add_argument("--geometry-atol", type=float, default=1e-6,
+                        help="Absolute tolerance in angstrom for available coordinates and boxes (default: 1e-6).")
+    parser.add_argument("--require-geometry", action="store_true",
+                        help="Require coordinates and boxes in both datasets. Otherwise missing fields are unverified.")
     parser.add_argument("--plot", action="store_true", help="Write an energy/force parity PNG.")
 
 
@@ -211,6 +292,8 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
         reference_name=args.reference_name,
         prediction_name=args.prediction_name,
         plot=args.plot,
+        geometry_atol=args.geometry_atol,
+        require_geometry=args.require_geometry,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return report

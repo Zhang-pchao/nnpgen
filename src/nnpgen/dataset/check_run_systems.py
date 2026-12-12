@@ -21,7 +21,8 @@ def normalize_path(path):
 
 
 def path_has_test_component(path):
-    return any("test" in part.lower() for part in normalize_path(path).split(os.sep) if part)
+    """Match a test split by token without filtering e.g. latest or contest."""
+    return bool(re.search(r"(?:^|[^a-z0-9])test(?:$|[^a-z0-9])", str(path), re.IGNORECASE))
 
 
 def get_training_data(config):
@@ -108,11 +109,8 @@ def raw_system_groups(run_json_path):
 
 
 def parse_type_map_raw(path):
-    values = []
-    with open(path, encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            values.extend(re.findall(r"[A-Za-z][A-Za-z0-9]*", line))
-    return values
+    with open(path, encoding="utf-8") as handle:
+        return handle.read().split()
 
 
 def check_type_map(values, expected):
@@ -142,7 +140,7 @@ def scan_dataset_systems(dataset_root):
     for root, dirs, _files in os.walk(dataset_root):
         dirs[:] = [name for name in dirs if not name.startswith(".") and name != "__pycache__"]
 
-        if path_has_test_component(root):
+        if path_has_test_component(os.path.relpath(root, dataset_root)):
             skipped_test_dirs += 1
             dirs[:] = []
             continue
@@ -167,23 +165,28 @@ def write_report(report_path, report):
     parent = os.path.dirname(report_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(report_path, "w", encoding="utf-8") as handle:
+    with open(report_path, "x", encoding="utf-8") as handle:
         handle.write(report)
 
 
 def build_report(args):
     run_json = normalize_path(args.run_json)
     dataset_root = normalize_path(args.dataset_root)
+    if not os.path.isdir(dataset_root):
+        raise ValueError("Dataset root does not exist: {}".format(dataset_root))
     config = load_json(run_json)
 
     expected_type_map = config.get("model", {}).get("type_map")
-    if not isinstance(expected_type_map, list):
-        raise ValueError("Cannot find model.type_map list in run.json")
+    if (not isinstance(expected_type_map, list) or not expected_type_map
+            or not all(isinstance(v, str) and v.strip() for v in expected_type_map)
+            or len(set(expected_type_map)) != len(expected_type_map)):
+        raise ValueError("model.type_map must be a nonempty list of unique names")
 
     training_data = get_training_data(config)
     systems = training_data.get("systems")
-    if not isinstance(systems, list):
-        raise ValueError("training_data.systems is not a list")
+    if (not isinstance(systems, list) or not systems
+            or not all(isinstance(v, str) and v.strip() for v in systems)):
+        raise ValueError("training_data.systems must be a nonempty list of paths")
 
     normalized_systems = [normalize_path(path) for path in systems]
     listed_set = set(normalized_systems)
@@ -192,7 +195,7 @@ def build_report(args):
     raw_groups = raw_system_groups(run_json)
 
     duplicate_paths = sorted(path for path, count in Counter(normalized_systems).items() if count > 1)
-    outside_dataset = sorted(path for path in normalized_systems if not path.startswith(dataset_root + os.sep))
+    outside_dataset = sorted(path for path in normalized_systems if os.path.commonpath([dataset_root, path]) != dataset_root)
     missing_dirs = sorted(path for path in normalized_systems if not os.path.isdir(path))
     existing_dirs = [path for path in normalized_systems if os.path.isdir(path)]
 
@@ -215,7 +218,7 @@ def build_report(args):
 
     dataset_systems, skipped_test_dirs = scan_dataset_systems(dataset_root)
     unlisted_dataset_systems = sorted(path for path in dataset_systems if path not in listed_set)
-    listed_missing_from_dataset_scan = sorted(path for path in listed_set if path.startswith(dataset_root + os.sep) and path not in dataset_systems)
+    listed_missing_from_dataset_scan = sorted(path for path in listed_set if path not in outside_dataset and path not in dataset_systems)
 
     unlisted_bad_type_map = []
     unlisted_type_map_counter = Counter()
@@ -401,7 +404,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-json", required=True, help="Path to run.json")
     parser.add_argument("--dataset-root", required=True, help="Dataset root to scan")
-    parser.add_argument("--report", required=True, help="Output Markdown report path")
+    parser.add_argument("--report", required=True, help="New Markdown report path (existing files are preserved)")
     args = parser.parse_args()
 
     report = build_report(args)

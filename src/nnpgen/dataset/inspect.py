@@ -7,11 +7,12 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
 
-from ..utils import write_json
-from .manifest import build_manifest_rows, inspect_roots, write_manifest
+from ..utils import write_new_json
+from .manifest import manifest_rows, inspect_roots, write_manifest
 
 
 def add_inspect_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--relative-paths", action="store_true", help="Store system paths relative to the TSV file.")
     parser.add_argument("--root", action="append", required=True, help="Dataset root or DPData group; repeat for multiple roots.")
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON inspection report.")
     parser.add_argument("--manifest", type=Path, default=None, help="Optional TSV manifest generated from valid groups.")
@@ -20,15 +21,24 @@ def add_inspect_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def run_inspect(args: argparse.Namespace) -> Dict[str, Any]:
-    roots = [Path(value) for value in args.root]
-    report = inspect_roots(roots)
+    if getattr(args, "relative_paths", False) and not args.manifest:
+        raise ValueError("--relative-paths requires --manifest")
+    targets = [Path(value).expanduser() for value in (args.output, args.manifest) if value]
+    for path in targets:
+        if path.is_symlink() or path.exists():
+            raise FileExistsError(f"choose a new report or manifest path: {path}")
+    if len(targets) == 2:
+        first, second = (p.resolve() for p in targets)
+        if first.is_relative_to(second) or second.is_relative_to(first):
+            raise ValueError("report and manifest must have independent paths")
+    report = inspect_roots([Path(value) for value in args.root])
     if args.manifest and report["valid"]:
-        rows, _ = build_manifest_rows(roots, block=str(args.block), label=str(args.label))
-        write_manifest(args.manifest, rows)
+        rows = manifest_rows(report, block=str(args.block), label=str(args.label))
+        write_manifest(args.manifest, rows, relative_paths=getattr(args, "relative_paths", False))
         report["manifest"] = str(Path(args.manifest).expanduser().resolve())
         report["manifest_rows"] = len(rows)
     if args.output:
-        write_json(Path(args.output), report)
+        write_new_json(Path(args.output).expanduser(), report)
     print(json.dumps(report, indent=2, sort_keys=True))
     if not report["valid"]:
         raise ValueError("dataset inspection failed: " + "; ".join(report["errors"]))
@@ -36,6 +46,7 @@ def run_inspect(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def add_manifest_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--relative-paths", action="store_true", help="Store system paths relative to the TSV file.")
     parser.add_argument("--root", action="append", required=True, help="Dataset root or DPData group; repeat for multiple roots.")
     parser.add_argument("--output", type=Path, required=True, help="Output TSV manifest.")
     parser.add_argument("--report", type=Path, default=None, help="Optional JSON inspection report.")
@@ -44,15 +55,10 @@ def add_manifest_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def run_build_manifest(args: argparse.Namespace) -> Dict[str, Any]:
-    roots = [Path(value) for value in args.root]
-    rows, report = build_manifest_rows(roots, block=str(args.block), label=str(args.label))
-    write_manifest(args.output, rows)
-    report["manifest"] = str(Path(args.output).expanduser().resolve())
-    report["manifest_rows"] = len(rows)
-    if args.report:
-        write_json(Path(args.report), report)
-    print(json.dumps(report, indent=2, sort_keys=True))
-    return report
+    return run_inspect(argparse.Namespace(
+        root=args.root, manifest=args.output, output=args.report, block=args.block,
+        label=args.label, relative_paths=getattr(args, "relative_paths", False),
+    ))
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:

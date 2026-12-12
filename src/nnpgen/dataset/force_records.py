@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 from pathlib import Path
+from zipfile import BadZipFile
 
-import numpy as np
 
 from .lmdb import write_force_lmdb
 
@@ -18,32 +19,49 @@ def convert(manifest, output):
     are positive linear weights. No energy or virial placeholders are created.
     Project-specific centroid sampling and teacher qualification stay upstream.
     """
-    manifest = Path(manifest).resolve()
-    spec = json.loads(manifest.read_text())
-    records = spec["records"]
-    if not records:
-        raise ValueError("records must not be empty")
-    paths = []
-    for row in records:
-        p = Path(row["path"])
-        p = (manifest.parent / p).resolve() if not p.is_absolute() else p.resolve()
-        if p in paths:
-            raise ValueError("duplicate force record")
-        digest = hashlib.sha256(p.read_bytes()).hexdigest()
-        if digest != row["sha256"]:
-            raise ValueError(f"record checksum mismatch: {p}")
-        paths.append(p)
+    import numpy as np
+
+    manifest = Path(manifest).expanduser().resolve()
+    content = manifest.read_bytes()
+    spec = json.loads(content)
+    if not isinstance(spec, dict) or "type_map" not in spec or "natoms" not in spec:
+        raise ValueError("force manifest requires type_map, natoms and records")
+    records = spec.get("records")
+    if not isinstance(records, list) or not records:
+        raise ValueError("records must be a nonempty list")
+    paths = {}
+    for index, row in enumerate(records):
+        if not isinstance(row, dict) or not isinstance(row.get("path"), str) or not row["path"].strip():
+            raise ValueError(f"record {index} requires a path")
+        path = (manifest.parent / row["path"]).resolve()
+        if path in paths:
+            raise ValueError(f"duplicate force record: {path}")
+        digest = row.get("sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError(f"invalid SHA256 checksum for record {index}")
+        paths[path] = digest
+
     def frames():
-        for path, row in zip(paths, records):
+        for path, digest in paths.items():
             payload = path.read_bytes()
-            if hashlib.sha256(payload).hexdigest() != row["sha256"]:
-                raise ValueError(f"record changed while reading: {path}")
-            import io
-            with np.load(io.BytesIO(payload), allow_pickle=False) as record:
-                yield {k: record[k] for k in record.files}
-    report = write_force_lmdb(frames(), Path(output), spec["type_map"], len(paths), int(spec["natoms"]))
-    (Path(output) / "nnpgen-provenance.json").write_text(json.dumps({"manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(), "contract": spec}, indent=2) + "\n")
-    return report
+            if hashlib.sha256(payload).hexdigest() != digest:
+                raise ValueError(f"record checksum mismatch: {path}")
+            try:
+                record = np.load(io.BytesIO(payload), allow_pickle=False)
+                if isinstance(record, np.ndarray):
+                    raise ValueError("expected NPZ")
+                with record:
+                    if len(record.files) != len(set(record.files)):
+                        raise ValueError("duplicate NPZ keys")
+                    frame = {k: record[k] for k in record.files}
+            except (ValueError, EOFError, BadZipFile) as exc:
+                raise ValueError(f"invalid NPZ force record {path}: {exc}") from exc
+            yield frame
+
+    return write_force_lmdb(
+        frames(), Path(output), spec["type_map"], len(paths), spec["natoms"],
+        provenance={"manifest_sha256": hashlib.sha256(content).hexdigest(), "contract": spec},
+    )
 
 
 def main(argv=None):

@@ -11,18 +11,17 @@ import argparse
 import csv
 import json
 import math
-import os
-import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence
 
-import numpy as np
-from ase import Atoms
-from ase.build import make_supercell
-from ase.io import read, write
+from ._run_scripts import add_script_arguments, check_outputs, output_prefix, write_builder_scripts
+
+if TYPE_CHECKING:
+    import numpy as np
+    from ase import Atoms
 
 
 AVOGADRO = 6.02214076e23
@@ -58,7 +57,7 @@ def sphere_volume(radius: float) -> float:
 def add_sio2_nanodroplet_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--source-slab", type=Path, required=True, help="Input alpha-SiO2 slab extxyz.")
     parser.add_argument("--output-dir", type=Path, required=True, help="Directory for generated outputs.")
-    parser.add_argument("--output-prefix", default="sio2_nanodroplet", help="Output filename prefix.")
+    parser.add_argument("--output-prefix", type=output_prefix, default="sio2_nanodroplet", help="Output filename prefix.")
     parser.add_argument("--template-dir", type=Path, required=True, help="Directory containing H2O.xyz.")
 
     parser.add_argument("--repeat-a", type=int, default=1, help="ASE repeat count along cell vector a.")
@@ -86,12 +85,7 @@ def add_sio2_nanodroplet_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--estimate-only", action="store_true", help="Write geometry/count summary without inserting water.")
     parser.add_argument("--type-map", default="", help="Comma-separated LAMMPS element order; default is sorted present elements.")
     parser.add_argument("--skip-lammps-data", action="store_true", help="Do not write ASE LAMMPS atomic data.")
-    parser.add_argument("--write-run-scripts", action="store_true", help="Write reusable shell and SLURM scripts.")
-    parser.add_argument("--run-script-dir", type=Path, default=None, help="Directory for reusable run scripts.")
-    parser.add_argument("--slurm-script-dir", type=Path, default=None, help="Directory for generated SLURM scripts.")
-    parser.add_argument("--log-dir", type=Path, default=None, help="Directory for build and SLURM logs.")
-    parser.add_argument("--conda-env", default=os.environ.get("NNPGEN_CONDA_ENV", "mace_ase_2"))
-    parser.add_argument("--repo-root", type=Path, default=Path.cwd(), help="nnpgen repository root.")
+    add_script_arguments(parser)
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -101,6 +95,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 
 def read_first_frame(path: Path) -> Atoms:
+    from ase import Atoms
+    from ase.io import read
+
     atoms = read(str(path), index=0)
     if not isinstance(atoms, Atoms):
         raise TypeError(f"Expected one Atoms frame from {path}")
@@ -117,6 +114,9 @@ def point_from_uvz(cell: np.ndarray, u: float, v: float, z: float) -> np.ndarray
 
 
 def prepare_slab(args: argparse.Namespace) -> Atoms:
+    import numpy as np
+    from ase.build import make_supercell
+
     if args.repeat_a < 1 or args.repeat_b < 1:
         raise ValueError("--repeat-a and --repeat-b must be positive integers")
     slab = read_first_frame(args.source_slab).copy()
@@ -157,6 +157,8 @@ def prepare_slab(args: argparse.Namespace) -> Atoms:
 
 
 def build_geometry(slab: Atoms, args: argparse.Namespace) -> DropletGeometry:
+    import numpy as np
+
     if float(args.droplet_radius) <= 0.0:
         raise ValueError("--droplet-radius must be positive")
     if float(args.droplet_bottom_gap) < 0.0:
@@ -220,6 +222,8 @@ def load_h2o_template(template_dir: Path) -> Atoms:
 
 
 def packmol_box_bounds(slab: Atoms, geometry: DropletGeometry, args: argparse.Namespace) -> tuple[float, float, float, float, float, float]:
+    import numpy as np
+
     cell = np.array(slab.cell.array, dtype=float)
     xlo = float(args.buffer_xy)
     ylo = float(args.buffer_xy)
@@ -234,6 +238,9 @@ def run_packmol_placement(
     count: int,
     args: argparse.Namespace,
 ) -> tuple[Atoms, Dict[str, int]]:
+    import numpy as np
+    from ase.io import write
+
     cell = np.array(slab.cell.array, dtype=float)
     if any(abs(float(cell[i, j])) > CELL_ZERO_TOLERANCE for i, j in ((0, 1), (1, 0), (0, 2), (1, 2), (2, 0), (2, 1))):
         raise ValueError("Packmol requires an axis-aligned orthorhombic cell")
@@ -313,6 +320,8 @@ def write_outputs(
     inserted_counts: Dict[str, int],
     args: argparse.Namespace,
 ) -> Dict[str, object]:
+    from ase.io import write
+
     out_dir = args.output_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     prefix = args.output_prefix
@@ -386,42 +395,12 @@ def write_outputs(
     return summary
 
 
-def shell_join(items: Sequence[object]) -> str:
-    return " ".join(shlex.quote(str(item)) for item in items)
-
-
 def write_run_scripts(args: argparse.Namespace, argv: Sequence[str]) -> None:
-    out_dir = args.output_dir.resolve()
-    run_dir = (args.run_script_dir or out_dir).resolve()
-    slurm_dir = (args.slurm_script_dir or out_dir).resolve()
-    log_dir = (args.log_dir or out_dir).resolve()
-    for directory in (run_dir, slurm_dir, log_dir):
-        directory.mkdir(parents=True, exist_ok=True)
-    run_path = run_dir / f"run_{args.output_prefix}.sh"
-    sbatch_path = slurm_dir / f"submit_{args.output_prefix}.sbatch"
-    log_path = log_dir / f"{args.output_prefix}.build.log"
-    slurm_log_path = log_dir / f"{args.output_prefix}.slurm-%j.out"
-    command = shell_join(["python", "-m", "nnpgen", "geo", "build-sio2-nanodroplet", *argv])
-    run_path.write_text(
-        "#!/usr/bin/env bash\nset -euo pipefail\n\n"
-        "if ! command -v module >/dev/null 2>&1 && [ -f /etc/profile.d/modules.sh ]; then source /etc/profile.d/modules.sh; fi\n"
-        f"module load conda\nconda activate {shlex.quote(str(args.conda_env))}\n"
-        f"export PYTHONPATH={shlex.quote(str(args.repo_root.resolve() / 'src'))}:${{PYTHONPATH:-}}\n"
-        f"export PATH=$PATH:{shlex.quote(str(Path(args.packmol_bin).resolve().parent))}\n"
-        f"cd {shlex.quote(str(out_dir))}\n{command} 2>&1 | tee {shlex.quote(str(log_path))}\n",
-        encoding="utf-8",
-    )
-    sbatch_path.write_text(
-        "#!/usr/bin/env bash\n#SBATCH -N 1\n#SBATCH -n 1\n#SBATCH -t 02:00:00\n"
-        f"#SBATCH --job-name={args.output_prefix[:32]}\n#SBATCH --output={slurm_log_path}\n\n"
-        f"cd {shlex.quote(str(out_dir))}\nbash {shlex.quote(str(run_path))}\n",
-        encoding="utf-8",
-    )
-    os.chmod(run_path, 0o755)
-    os.chmod(sbatch_path, 0o755)
+    write_builder_scripts(args, "build-sio2-nanodroplet")
 
 
 def run_sio2_nanodroplet(args: argparse.Namespace, argv: Optional[Sequence[str]] = None) -> Dict[str, object]:
+    check_outputs(args)
     slab = prepare_slab(args)
     geometry = build_geometry(slab, args)
     counts = resolve_counts(args, geometry)

@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
-from ..utils import write_json
+from ..utils import write_new_json
 from .manifest import (
     _read_type_metadata,
-    _validate_set_arrays,
     inspect_group,
     manifest_sha256,
     read_manifest,
@@ -24,7 +25,6 @@ from .manifest import (
 
 SCHEMA = "nnpgen.dpa4c-lmdb.v1"
 LEGACY_SCHEMA = "legacy-dpa4c"
-FRAME_FIELDS = ("atom_types", "coords", "cells", "energies", "forces")
 
 
 def _dependencies() -> Tuple[Any, Any]:
@@ -46,18 +46,28 @@ def _parse_type_map(value: str) -> List[str]:
 
 
 def _pack_array(value: np.ndarray) -> Dict[str, Any]:
+    import numpy as np
+
     array = np.ascontiguousarray(value)
+    if array.dtype.kind not in "iuf":
+        raise ValueError("packed arrays must have a real numeric dtype")
     return {"type": array.dtype.str, "shape": list(array.shape), "data": array.tobytes()}
 
 
 def _unpack_array(value: Mapping[str, Any]) -> np.ndarray:
+    import numpy as np
+
     try:
         dtype = np.dtype(str(value["type"]))
-        shape = tuple(int(item) for item in value["shape"])
+        shape = value["shape"]
         data = value["data"]
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("invalid packed array") from exc
-    expected = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
+    if dtype.kind not in "iuf" or not isinstance(data, bytes):
+        raise ValueError("invalid packed array dtype or data")
+    if not isinstance(shape, list) or not all(type(i) is int and i > 0 for i in shape):
+        raise ValueError("invalid packed array shape")
+    expected = math.prod(shape) * dtype.itemsize
     if len(data) != expected:
         raise ValueError("packed array byte count does not match shape and dtype")
     return np.frombuffer(data, dtype=dtype).reshape(shape)
@@ -72,22 +82,30 @@ def _manifest_systems(manifest: Path) -> Tuple[List[Dict[str, str]], List[Dict[s
     infos: List[Dict[str, Any]] = []
     for row in rows:
         group = Path(row["system_path"])
+        if (group / "nopbc").exists():
+            raise ValueError(f"nonperiodic systems cannot be encoded in this LMDB schema: {group}")
         info = inspect_group(group)
         if row.get("frames") and int(row["frames"]) != int(info["frames"]):
             raise ValueError(f"manifest frame count mismatch: {group}")
         if row.get("natoms") and int(row["natoms"]) != int(info["natoms"]):
             raise ValueError(f"manifest atom count mismatch: {group}")
+        for key in ("type_map_sha256", "type_sha256"):
+            if row.get(key) and row[key] != info[key]:
+                raise ValueError(f"manifest {key} mismatch: {group}")
+        for item in info["sets"]:
+            if item.get("extra_arrays"):
+                raise ValueError(f"unsupported NPY arrays in {item['path']}: {item['extra_arrays']}")
         infos.append(info)
     return rows, infos
 
 
-def _canonical_type_map(rows: Sequence[Mapping[str, str]], requested: str) -> List[str]:
+def _canonical_type_map(infos: Sequence[Mapping[str, Any]], requested: str) -> List[str]:
     explicit = _parse_type_map(requested)
     if explicit:
         return explicit
     result: List[str] = []
-    for row in rows:
-        for name in _read_type_metadata(Path(row["system_path"]))["type_map"]:
+    for info in infos:
+        for name in info["type_map"]:
             if name not in result:
                 result.append(name)
     if not result:
@@ -105,13 +123,65 @@ def _estimated_map_size(rows: Sequence[Mapping[str, str]]) -> int:
     return max(64 * 1024 * 1024, total * 3 + 16 * 1024 * 1024)
 
 
+def _new_path(path: Path) -> Path:
+    path = Path(path).expanduser()
+    if path.exists() or path.is_symlink():
+        raise FileExistsError(f"refusing existing output: {path}")
+    return path.parent.resolve() / path.name
+
+
 def _atomic_staging_path(output: Path) -> Path:
-    staging = output.with_name(f".{output.name}.staging.{os.getpid()}")
-    if output.exists():
-        raise FileExistsError(f"refusing existing LMDB output: {output}")
-    if staging.exists():
-        raise FileExistsError(f"refusing existing staging path: {staging}")
-    return staging
+    return _new_path(output.with_name(f".{output.name}.staging.{os.getpid()}"))
+
+
+def _source_types(info: Mapping[str, Any], global_index: Mapping[str, int]) -> np.ndarray:
+    import numpy as np
+
+    group = Path(info["system_path"])
+    current = _read_type_metadata(group)
+    if any(current[key] != info[key] for key in ("type_map_sha256", "type_sha256")):
+        raise ValueError(f"type metadata changed during processing: {group}")
+    missing = [name for name in current["type_map"] if name not in global_index]
+    if missing:
+        raise ValueError(f"dataset elements missing from global type map at {group}: {missing}")
+    remap = np.asarray([global_index[name] for name in current["type_map"]], dtype=np.int32)
+    return remap[current["types"]]
+
+
+def _source_sets(info: Mapping[str, Any], cap: int) -> Iterable[Tuple[int, Dict[str, Any], int]]:
+    """Visit the same first N frames per system in conversion and comparison."""
+    import numpy as np
+
+    remaining = cap or info["frames"]
+    for set_id, item in enumerate(info["sets"]):
+        if remaining <= 0:
+            break
+        names = ["coord", "box", "energy", "force"]
+        if item["virial_frames"]:
+            names.append("virial")
+        arrays = {
+            name: np.load(Path(item["path"]) / f"{name}.npy", mmap_mode="r", allow_pickle=False)
+            for name in names
+        }
+        if any(list(array.shape) != item["shapes"][name] for name, array in arrays.items()):
+            raise ValueError(f"NPY array shape changed while reading {item['path']}")
+        count = min(remaining, item["frames"])
+        yield set_id, arrays, count
+        remaining -= count
+
+
+def _source_values(arrays: Mapping[str, Any], offset: int, natoms: int) -> Dict[str, np.ndarray]:
+    import numpy as np
+
+    values = {
+        "coords": np.asarray(arrays["coord"][offset]).reshape(natoms, 3),
+        "cells": np.asarray(arrays["box"][offset]).reshape(3, 3),
+        "energies": np.asarray(arrays["energy"][offset]).reshape(1),
+        "forces": np.asarray(arrays["force"][offset]).reshape(natoms, 3),
+    }
+    if "virial" in arrays:
+        values["virials"] = np.asarray(arrays["virial"][offset]).reshape(9)
+    return values
 
 
 def convert_npy_to_lmdb(
@@ -124,18 +194,26 @@ def convert_npy_to_lmdb(
 ) -> Dict[str, Any]:
     """Convert a manifest of DPData groups into the DPA4C LMDB schema."""
 
-    if int(max_frames_per_system) < 0:
-        raise ValueError("max-frames-per-system must be non-negative")
-    rows, infos = _manifest_systems(Path(manifest))
-    global_type_map = _canonical_type_map(rows, type_map)
-    global_index = {name: index for index, name in enumerate(global_type_map)}
-    output = Path(output).expanduser().resolve()
-    report_path = Path(report_path).expanduser().resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
+    import numpy as np
+
+    if type(max_frames_per_system) is not int or max_frames_per_system < 0:
+        raise ValueError("max-frames-per-system must be a non-negative integer")
+    if type(map_size) is not int or map_size < 0:
+        raise ValueError("map_size must be a non-negative integer")
+    output = _new_path(output)
+    report_path = _new_path(report_path)
     staging = _atomic_staging_path(output)
-    staging.mkdir(parents=True)
+    if report_path.is_relative_to(output) or report_path.is_relative_to(staging):
+        raise ValueError("report must be outside the LMDB directory")
+    if output.is_relative_to(report_path):
+        raise ValueError("report cannot be an ancestor of the LMDB directory")
     lmdb, msgpack = _dependencies()
-    size = int(map_size) if int(map_size) > 0 else _estimated_map_size(rows)
+    source_digest = manifest_sha256(Path(manifest))
+    rows, infos = _manifest_systems(Path(manifest))
+    global_type_map = _canonical_type_map(infos, type_map)
+    global_index = {name: index for index, name in enumerate(global_type_map)}
+    size = map_size or _estimated_map_size(rows)
+    output.parent.mkdir(parents=True, exist_ok=True)
 
     frame_nlocs: List[int] = []
     frame_system_ids: List[int] = []
@@ -144,46 +222,26 @@ def convert_npy_to_lmdb(
     block_frames: Counter[str] = Counter()
     label_frames: Counter[str] = Counter()
     frame_index = 0
+    virial_frames = 0
     environment = None
     transaction = None
+    staging.mkdir()
     try:
         environment = lmdb.open(str(staging), map_size=size, subdir=True, meminit=False)
         transaction = environment.begin(write=True)
         for system_id, (row, info) in enumerate(zip(rows, infos)):
             group = Path(row["system_path"])
-            local_info = _read_type_metadata(group)
-            missing = [name for name in local_info["type_map"] if name not in global_index]
-            if missing:
-                raise ValueError(f"dataset elements missing from global type map at {group}: {missing}")
-            remap = np.asarray([global_index[name] for name in local_info["type_map"]], dtype=np.int32)
-            atom_types = remap[local_info["types"]].astype(np.int32, copy=False)
+            atom_types = _source_types(info, global_index)
             packed_atom_types = _pack_array(atom_types)
             source_frames = int(info["frames"])
-            remaining = int(max_frames_per_system) if int(max_frames_per_system) else None
             converted = 0
-            set_id = 0
-            for set_dir in sorted(path for path in group.glob("set.*") if path.is_dir()):
-                _validate_set_arrays(set_dir, int(atom_types.size))
-                arrays: Dict[str, Any] = {
-                    name: np.load(str(set_dir / f"{name}.npy"), mmap_mode="r")
-                    for name in ("coord", "box", "energy", "force")
-                }
-                virial_path = set_dir / "virial.npy"
-                if virial_path.is_file():
-                    arrays["virial"] = np.load(str(virial_path), mmap_mode="r")
-                nframes = int(arrays["energy"].shape[0])
-                if remaining is not None:
-                    nframes = min(nframes, remaining)
+            for set_id, arrays, nframes in _source_sets(info, max_frames_per_system):
+                if "virial" in arrays:
+                    virial_frames += nframes
                 for offset in range(nframes):
-                    frame: Dict[str, Any] = {
-                        "atom_types": packed_atom_types,
-                        "coords": _pack_array(np.asarray(arrays["coord"][offset]).reshape(int(atom_types.size), 3)),
-                        "cells": _pack_array(np.asarray(arrays["box"][offset]).reshape(3, 3)),
-                        "energies": _pack_array(np.asarray(arrays["energy"][offset]).reshape(1)),
-                        "forces": _pack_array(np.asarray(arrays["force"][offset]).reshape(int(atom_types.size), 3)),
-                    }
-                    if "virial" in arrays:
-                        frame["virials"] = _pack_array(np.asarray(arrays["virial"][offset]).reshape(9))
+                    values = _source_values(arrays, offset, int(atom_types.size))
+                    frame = {name: _pack_array(value) for name, value in values.items()}
+                    frame["atom_types"] = packed_atom_types
                     transaction.put(_frame_key(frame_index), msgpack.packb(frame, use_bin_type=True))
                     frame_nlocs.append(int(atom_types.size))
                     frame_system_ids.append(system_id)
@@ -197,11 +255,6 @@ def convert_npy_to_lmdb(
                     if frame_index % 1024 == 0:
                         transaction.commit()
                         transaction = environment.begin(write=True)
-                if remaining is not None:
-                    remaining -= nframes
-                    if remaining <= 0:
-                        break
-                set_id += 1
             if converted <= 0:
                 raise ValueError(f"zero converted frames: {group}")
             global_type_counts = np.bincount(atom_types, minlength=len(global_type_map)).astype(int).tolist()
@@ -216,8 +269,8 @@ def convert_npy_to_lmdb(
                     # total separately for human-readable provenance.
                     "natoms": global_type_counts,
                     "natoms_total": int(atom_types.size),
-                    "type_map": list(local_info["type_map"]),
-                    "type_counts": list(local_info["counts"]),
+                    "type_map": list(info["type_map"]),
+                    "type_counts": list(info["counts"]),
                     "frames_source": source_frames,
                     "frames_converted": converted,
                 }
@@ -239,46 +292,57 @@ def convert_npy_to_lmdb(
             "frame_system_ids": frame_system_ids,
             "frame_set_ids": frame_set_ids,
             "source_manifest": str(Path(manifest).expanduser().resolve()),
-            "source_manifest_sha256": manifest_sha256(Path(manifest)),
+            "source_manifest_sha256": source_digest,
         }
-        with environment.begin(write=True) as transaction:
-            transaction.put(b"__metadata__", msgpack.packb(metadata, use_bin_type=True))
+        with environment.begin(write=True) as metadata_txn:
+            metadata_txn.put(b"__metadata__", msgpack.packb(metadata, use_bin_type=True))
         environment.sync()
         environment.close()
         environment = None
-        os.replace(staging, output)
-    except Exception as exc:
-        if transaction is not None:
-            transaction.abort()
+        if manifest_sha256(Path(manifest)) != source_digest:
+            raise ValueError("manifest changed during conversion")
+        validation = validate_lmdb(staging, full=True)
+        if not validation["valid"]:
+            raise ValueError("staged LMDB validation failed: " + "; ".join(validation["errors"][:5]))
+        report = {
+            "status": "PASS",
+            "checked_frames": validation["checked_frames"],
+            "schema": SCHEMA,
+            "manifest": str(Path(manifest).expanduser().resolve()),
+            "manifest_sha256": metadata["source_manifest_sha256"],
+            "output": str(output),
+            "systems": len(rows),
+            "frames": frame_index,
+            "blocks": dict(sorted(block_frames.items())),
+            "labels": dict(sorted(label_frames.items())),
+            "natoms_min": min(frame_nlocs),
+            "natoms_max": max(frame_nlocs),
+            "virial_frames": virial_frames,
+            "type_map": global_type_map,
+            "map_size": size,
+            "max_frames_per_system": int(max_frames_per_system),
+        }
+        write_new_json(report_path, report)
+        try:
+            staging.rename(_new_path(output))
+        except BaseException:
+            report_path.unlink()
+            raise
+        return report
+    except BaseException as exc:
         if environment is not None:
             environment.close()
         shutil.rmtree(staging, ignore_errors=True)
         if isinstance(exc, lmdb.MapFullError):
             raise ValueError(f"LMDB map size is too small ({size} bytes); pass a larger --map-size-gib") from exc
+        if isinstance(exc, lmdb.Error):
+            raise ValueError(f"LMDB write failed: {exc}") from exc
         raise
-
-    report = {
-        "status": "PASS",
-        "schema": SCHEMA,
-        "manifest": str(Path(manifest).expanduser().resolve()),
-        "manifest_sha256": metadata["source_manifest_sha256"],
-        "output": str(output),
-        "systems": len(rows),
-        "frames": frame_index,
-        "blocks": dict(sorted(block_frames.items())),
-        "labels": dict(sorted(label_frames.items())),
-        "natoms_min": min(frame_nlocs),
-        "natoms_max": max(frame_nlocs),
-        "virial_frames": int(sum(item["virial_frames"] for info in infos for item in info["sets"])),
-        "type_map": global_type_map,
-        "map_size": size,
-        "max_frames_per_system": int(max_frames_per_system),
-    }
-    write_json(report_path, report)
-    return report
 
 
 def _decode_frame(raw: bytes, msgpack: Any) -> Dict[str, np.ndarray]:
+    import numpy as np
+
     decoded = msgpack.unpackb(raw, raw=False)
     if not isinstance(decoded, dict):
         raise ValueError("LMDB frame value is not a mapping")
@@ -288,6 +352,118 @@ def _decode_frame(raw: bytes, msgpack: Any) -> Dict[str, np.ndarray]:
     return result
 
 
+def _check_type_map(names: Sequence[str]) -> None:
+    if (
+        not isinstance(names, (list, tuple))
+        or not names
+        or not all(isinstance(name, str) and name.strip() == name and name for name in names)
+        or len(set(names)) != len(names)
+    ):
+        raise ValueError("type_map must contain unique nonempty names")
+
+
+def _read_metadata(transaction: Any, msgpack: Any) -> Dict[str, Any]:
+    raw = transaction.get(b"__metadata__")
+    if not raw:
+        raise ValueError("missing __metadata__")
+    metadata = msgpack.unpackb(raw, raw=False)
+    if not isinstance(metadata, dict) or not metadata:
+        raise ValueError("invalid __metadata__")
+    schema = metadata.get("schema")
+    if schema not in (None, "", SCHEMA):
+        raise ValueError(f"unsupported schema: {schema}")
+    if metadata.get("frame_idx_fmt", "012d") != "012d":
+        raise ValueError("unsupported frame_idx_fmt")
+    if schema == SCHEMA and metadata.get("label_policy") not in (None, "force-matching"):
+        raise ValueError("unsupported label_policy")
+    nframes = metadata.get("nframes")
+    if type(nframes) is not int or nframes <= 0:
+        raise ValueError("metadata nframes must be a positive integer")
+    if transaction.stat()["entries"] != nframes + 1:
+        raise ValueError("LMDB entry count does not match nframes plus metadata")
+    _check_type_map(metadata.get("type_map"))
+    paths = metadata.get("system_paths")
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
+        raise ValueError("metadata system_paths must be a nonempty list of paths")
+    for field in ("frame_nlocs", "frame_system_ids", "frame_set_ids"):
+        if field == "frame_set_ids" and field not in metadata:
+            continue
+        values = metadata.get(field)
+        if not isinstance(values, list) or len(values) != nframes:
+            raise ValueError(f"{field} length does not match nframes")
+        minimum = 1 if field == "frame_nlocs" else 0
+        if any(type(i) is not int or i < minimum for i in values):
+            raise ValueError(f"invalid integer in {field}")
+    per_system = Counter(metadata["frame_system_ids"])
+    if len(per_system) != len(paths) or max(per_system) >= len(paths):
+        raise ValueError("frame_system_ids do not match system_paths")
+
+    if schema == SCHEMA:
+        # The force-only writer has a single object, the NPY writer a list.
+        systems = metadata.get("system_info")
+        if isinstance(systems, dict):
+            systems = [systems]
+        if not isinstance(systems, list) or len(systems) != len(paths):
+            raise ValueError("system_info does not match system_paths")
+        for index, system in enumerate(systems):
+            if not isinstance(system, dict):
+                raise ValueError("invalid system_info entry")
+            counts = system.get("natoms")
+            if (
+                not isinstance(counts, list) or len(counts) != len(metadata["type_map"])
+                or any(type(n) is not int or n < 0 for n in counts) or not sum(counts)
+            ):
+                raise ValueError("invalid per-type atom counts in system_info")
+            for field, expected in (("natoms_total", sum(counts)), ("frames_converted", per_system[index]),
+                                    ("nframes", per_system[index])):
+                if field in system and (type(system[field]) is not int or system[field] != expected):
+                    raise ValueError(f"system_info {field} mismatch")
+        totals = [sum(s["natoms"]) for s in systems]
+        if any(n != totals[i] for n, i in zip(metadata["frame_nlocs"], metadata["frame_system_ids"])):
+            raise ValueError("frame_nlocs do not match system_info")
+        metadata["system_info"] = systems
+    return metadata
+
+
+def _read_frame(transaction: Any, msgpack: Any, metadata: Dict[str, Any], index: int) -> Dict[str, np.ndarray]:
+    import numpy as np
+
+    raw = transaction.get(_frame_key(index))
+    if not raw:
+        raise ValueError("missing frame key")
+    frame = _decode_frame(raw, msgpack)
+    natoms = metadata["frame_nlocs"][index]
+    shapes = {
+        "atom_types": (natoms,), "coords": (natoms, 3), "cells": (3, 3), "forces": (natoms, 3),
+    }
+    force_only = metadata.get("label_policy") == "force-matching"
+    if force_only:
+        shapes["atom_pref"] = (natoms, 1)
+        if set(frame) != set(shapes):
+            raise ValueError("missing or forbidden force-only labels")
+    else:
+        shapes["energies"] = (1,)
+        if "virials" in frame:
+            shapes["virials"] = (9,)
+    for name, shape in shapes.items():
+        if name not in frame or frame[name].shape != shape:
+            raise ValueError(f"missing {name} or unexpected shape, expected {shape}")
+    for name, values in frame.items():
+        if not np.isfinite(values).all():
+            raise ValueError(f"{name} contains NaN/Inf")
+    if force_only and np.any(frame["atom_pref"] <= 0):
+        raise ValueError("nonpositive atom_pref")
+    types = frame["atom_types"]
+    ntypes = len(metadata["type_map"])
+    if types.dtype.kind not in "iu" or np.any(types < 0) or np.any(types >= ntypes):
+        raise ValueError("invalid atom_types indices")
+    if metadata.get("schema") == SCHEMA:
+        system = metadata["system_info"][metadata["frame_system_ids"][index]]
+        if np.bincount(types.astype(np.intp, copy=False), minlength=ntypes).tolist() != system["natoms"]:
+            raise ValueError("atom_types composition differs from system_info")
+    return frame
+
+
 def validate_lmdb(
     input_path: Path,
     full: bool = False,
@@ -295,8 +471,10 @@ def validate_lmdb(
 ) -> Dict[str, Any]:
     """Validate metadata and representative/all DPA4C LMDB frame values."""
 
-    if int(sample_frames) < 0:
-        raise ValueError("sample-frames must be non-negative")
+    import numpy as np
+
+    if type(sample_frames) is not int or sample_frames < 0 or (not full and not sample_frames):
+        raise ValueError("sample-frames must be positive when sampling")
     lmdb, msgpack = _dependencies()
     input_path = Path(input_path).expanduser().resolve()
     if not input_path.is_dir():
@@ -304,110 +482,35 @@ def validate_lmdb(
     errors: List[str] = []
     checked = 0
     metadata: Dict[str, Any] = {}
-    environment = lmdb.open(str(input_path), readonly=True, lock=False, subdir=True)
+    decode_errors = (TypeError, ValueError, OverflowError, msgpack.UnpackException)
     try:
-        with environment.begin() as transaction:
-            raw_metadata = transaction.get(b"__metadata__")
-            if raw_metadata is None:
-                errors.append("missing __metadata__")
-            else:
+        with lmdb.open(str(input_path), readonly=True, lock=False) as env, env.begin() as txn:
+            metadata = _read_metadata(txn, msgpack)
+            nframes = metadata["nframes"]
+            indices = range(nframes) if full else np.linspace(
+                0, nframes - 1, min(sample_frames, nframes), dtype=int
+            ).tolist()
+            for index in indices:
                 try:
-                    metadata = msgpack.unpackb(raw_metadata, raw=False)
-                except Exception as exc:
-                    errors.append(f"invalid __metadata__: {exc}")
-            if metadata:
-                schema = metadata.get("schema")
-                if schema not in (None, "", SCHEMA):
-                    errors.append(f"unsupported schema: {schema}")
-                nframes = int(metadata.get("nframes", -1))
-                if nframes < 0:
-                    errors.append("metadata nframes is invalid")
-                    nframes = 0
-                if environment.stat()["entries"] != nframes + 1:
-                    errors.append("LMDB entry count does not match nframes plus metadata")
-                nlocs = list(metadata.get("frame_nlocs", []))
-                system_ids = list(metadata.get("frame_system_ids", []))
-                if len(nlocs) != nframes or len(system_ids) != nframes:
-                    errors.append("frame metadata arrays do not match nframes")
-                type_map = list(metadata.get("type_map", []))
-                if not type_map or len(type_map) != len(set(type_map)):
-                    errors.append("metadata type_map is empty or duplicated")
-                system_count = len(metadata.get("system_paths", []))
-                if any(int(value) < 0 or int(value) >= system_count for value in system_ids):
-                    errors.append("frame_system_ids contain an invalid system index")
-                if full:
-                    indices = range(nframes)
-                else:
-                    count = min(int(sample_frames), nframes)
-                    indices = np.linspace(0, nframes - 1, count, dtype=int).tolist() if count else []
-                for index in indices:
-                    raw_frame = transaction.get(_frame_key(index))
-                    if raw_frame is None:
-                        errors.append(f"missing frame key {index}")
-                        continue
-                    try:
-                        frame = _decode_frame(raw_frame, msgpack)
-                        force_only = metadata.get("label_policy") == "force-matching"
-                        required = tuple(name for name in FRAME_FIELDS if name != "energies") + ("atom_pref",) if force_only else FRAME_FIELDS
-                        missing = [name for name in required if name not in frame]
-                        if missing:
-                            errors.append(f"frame {index} missing fields: {missing}")
-                            continue
-                        natoms = int(nlocs[index])
-                        expected_shapes = {
-                            "atom_types": (natoms,),
-                            "coords": (natoms, 3),
-                            "cells": (3, 3),
-                            "energies": (1,),
-                            "forces": (natoms, 3),
-                        }
-                        if force_only:
-                            expected_shapes.pop("energies")
-                            expected_shapes["atom_pref"] = (natoms, 1)
-                            if "energies" in frame or "virials" in frame:
-                                errors.append(f"frame {index} has forbidden force-only labels")
-                            if np.any(frame["atom_pref"] <= 0):
-                                errors.append(f"frame {index} has nonpositive atom_pref")
-                        for name, shape in expected_shapes.items():
-                            if tuple(frame[name].shape) != shape:
-                                errors.append(f"frame {index} {name} shape {frame[name].shape} != {shape}")
-                            if not np.isfinite(frame[name]).all():
-                                errors.append(f"frame {index} {name} contains NaN/Inf")
-                        if not np.issubdtype(frame["atom_types"].dtype, np.integer):
-                            errors.append(f"frame {index} atom_types must be integer")
-                        if frame["atom_types"].size and (
-                            int(frame["atom_types"].min()) < 0
-                            or int(frame["atom_types"].max()) >= len(type_map)
-                        ):
-                            errors.append(f"frame {index} atom_types contain an invalid type index")
-                        if "virials" in frame and tuple(frame["virials"].shape) != (9,):
-                            errors.append(f"frame {index} virials shape is invalid")
-                        if "virials" in frame and not np.isfinite(frame["virials"]).all():
-                            errors.append(f"frame {index} virials contains NaN/Inf")
-                        checked += 1
-                    except (TypeError, ValueError, KeyError) as exc:
-                        errors.append(f"frame {index} decode failed: {exc}")
-    finally:
-        environment.close()
-
-    report = {
-        "status": "PASS" if not errors else "FAIL",
+                    _read_frame(txn, msgpack, metadata, index)
+                    checked += 1
+                except decode_errors as exc:
+                    if len(errors) < 10:
+                        errors.append(f"frame {index}: {exc}")
+    except (lmdb.Error, *decode_errors) as exc:
+        errors.append(f"invalid LMDB or metadata: {exc}")
+    return {
+        "status": "FAIL" if errors else "PASS",
         "valid": not errors,
         "schema": metadata.get("schema") or LEGACY_SCHEMA,
         "input": str(input_path),
         "systems": len(metadata.get("system_paths", [])),
-        "frames": int(metadata.get("nframes", 0) or 0),
+        "frames": metadata.get("nframes", 0),
         "checked_frames": checked,
+        "validation_mode": "full" if full else "sample",
         "type_map": metadata.get("type_map", []),
         "errors": errors,
     }
-    return report
-
-
-def _max_abs_difference(expected: np.ndarray, actual: np.ndarray) -> float:
-    if expected.size == 0:
-        return 0.0
-    return float(np.max(np.abs(np.asarray(actual) - np.asarray(expected))))
 
 
 def compare_npy_lmdb(
@@ -416,100 +519,95 @@ def compare_npy_lmdb(
     output: Optional[Path] = None,
     atol: float = 0.0,
     max_errors: int = 10,
+    max_frames_per_system: int = 0,
 ) -> Dict[str, Any]:
-    """Compare source NPY frames with the LMDB frame order and values."""
+    """Compare source frames with the LMDB, applying only an explicit per-system cap."""
 
-    if float(atol) < 0:
-        raise ValueError("atol must be non-negative")
-    if int(max_errors) < 1:
+    import numpy as np
+
+    if not math.isfinite(atol) or atol < 0:
+        raise ValueError("atol must be finite and non-negative")
+    if type(max_errors) is not int or max_errors < 1:
         raise ValueError("max-errors must be positive")
+    if type(max_frames_per_system) is not int or max_frames_per_system < 0:
+        raise ValueError("max-frames-per-system must be a non-negative integer")
+    if output is not None:
+        output = _new_path(output)
+    source_digest = manifest_sha256(Path(manifest))
     rows, infos = _manifest_systems(Path(manifest))
     lmdb, msgpack = _dependencies()
     lmdb_path = Path(lmdb_path).expanduser().resolve()
     errors: List[str] = []
     compared = 0
-    max_diffs: Counter[str] = Counter()
-    environment = lmdb.open(str(lmdb_path), readonly=True, lock=False, subdir=True)
-    try:
-        with environment.begin() as transaction:
-            raw_metadata = transaction.get(b"__metadata__")
-            if raw_metadata is None:
-                raise ValueError("LMDB is missing __metadata__")
-            metadata = msgpack.unpackb(raw_metadata, raw=False)
-            expected_sha = manifest_sha256(Path(manifest))
-            if metadata.get("source_manifest_sha256") != expected_sha:
-                errors.append("source manifest SHA256 differs from LMDB metadata")
-            global_type_map = list(metadata.get("type_map", []))
-            global_index = {name: index for index, name in enumerate(global_type_map)}
-            actual_frames = int(metadata.get("nframes", 0))
-            frame_index = 0
-            for system_id, (row, info) in enumerate(zip(rows, infos)):
-                group = Path(row["system_path"])
-                local_info = _read_type_metadata(group)
-                remap = np.asarray([global_index[name] for name in local_info["type_map"]], dtype=np.int32)
-                expected_types = remap[local_info["types"]].astype(np.int32, copy=False)
-                for set_dir in sorted(path for path in group.glob("set.*") if path.is_dir()):
-                    _validate_set_arrays(set_dir, int(expected_types.size))
-                    arrays: Dict[str, Any] = {
-                        name: np.load(str(set_dir / f"{name}.npy"), mmap_mode="r")
-                        for name in ("coord", "box", "energy", "force")
-                    }
-                    virial_path = set_dir / "virial.npy"
-                    if virial_path.is_file():
-                        arrays["virial"] = np.load(str(virial_path), mmap_mode="r")
-                    for offset in range(int(arrays["energy"].shape[0])):
-                        if frame_index >= actual_frames:
-                            errors.append("LMDB has fewer frames than the source manifest")
-                            break
-                        raw_frame = transaction.get(_frame_key(frame_index))
-                        if raw_frame is None:
-                            errors.append(f"missing LMDB frame {frame_index}")
-                            frame_index += 1
-                            continue
-                        frame = _decode_frame(raw_frame, msgpack)
-                        expected_values = {
-                            "atom_types": expected_types,
-                            "coords": np.asarray(arrays["coord"][offset]).reshape(int(expected_types.size), 3),
-                            "cells": np.asarray(arrays["box"][offset]).reshape(3, 3),
-                            "energies": np.asarray(arrays["energy"][offset]).reshape(1),
-                            "forces": np.asarray(arrays["force"][offset]).reshape(int(expected_types.size), 3),
-                        }
-                        for name, expected in expected_values.items():
-                            actual = frame.get(name)
-                            if actual is None or actual.shape != expected.shape or not np.allclose(actual, expected, rtol=0.0, atol=float(atol), equal_nan=False):
-                                if len(errors) < int(max_errors):
-                                    errors.append(f"frame {frame_index} {name} differs from NPY source")
-                            max_diffs[name] = max(max_diffs[name], _max_abs_difference(expected, actual) if actual is not None and actual.shape == expected.shape else float("inf"))
-                        if "virial" in arrays:
-                            expected_virial = np.asarray(arrays["virial"][offset]).reshape(9)
-                            actual_virial = frame.get("virials")
-                            if actual_virial is None or actual_virial.shape != expected_virial.shape or not np.allclose(actual_virial, expected_virial, rtol=0.0, atol=float(atol), equal_nan=False):
-                                if len(errors) < int(max_errors):
-                                    errors.append(f"frame {frame_index} virials differs from NPY source")
-                                max_diffs["virials"] = max(max_diffs["virials"], _max_abs_difference(expected_virial, actual_virial) if actual_virial is not None and actual_virial.shape == expected_virial.shape else float("inf"))
-                        elif "virials" in frame:
-                            if len(errors) < int(max_errors):
-                                errors.append(f"frame {frame_index} contains unexpected virials")
-                        compared += 1
-                        frame_index += 1
-            if frame_index != actual_frames:
-                errors.append(f"LMDB frame count {actual_frames} != source frame count {frame_index}")
-    finally:
-        environment.close()
+    max_diffs: Dict[str, float] = {}
+    expected_frames = sum(min(info["frames"], max_frames_per_system or info["frames"]) for info in infos)
 
+    def mismatch(message: str) -> None:
+        if len(errors) < max_errors:
+            errors.append(message)
+
+    decode_errors = (TypeError, ValueError, OverflowError, msgpack.UnpackException)
+    try:
+        with lmdb.open(str(lmdb_path), readonly=True, lock=False) as env, env.begin() as txn:
+            metadata = _read_metadata(txn, msgpack)
+            if metadata.get("source_manifest_sha256") != source_digest:
+                mismatch("source manifest SHA256 differs from LMDB metadata")
+            if metadata["nframes"] != expected_frames:
+                raise ValueError(f"LMDB frame count {metadata['nframes']} != expected frame count {expected_frames}")
+            global_index = {name: index for index, name in enumerate(metadata["type_map"])}
+            frame_index = 0
+            for system_id, info in enumerate(infos):
+                expected_types = _source_types(info, global_index)
+                for set_id, arrays, nframes in _source_sets(info, max_frames_per_system):
+                    for offset in range(nframes):
+                        index = frame_index
+                        frame_index += 1
+                        if metadata["frame_system_ids"][index] != system_id:
+                            mismatch(f"frame {index} system index differs from NPY source")
+                        if "frame_set_ids" in metadata and metadata["frame_set_ids"][index] != set_id:
+                            mismatch(f"frame {index} set index differs from NPY source")
+                        try:
+                            frame = _read_frame(txn, msgpack, metadata, index)
+                        except decode_errors as exc:
+                            mismatch(f"frame {index}: {exc}")
+                            continue
+                        expected = _source_values(arrays, offset, int(expected_types.size))
+                        expected["atom_types"] = expected_types
+                        if set(frame) != set(expected):
+                            mismatch(f"frame {index} field names differ from NPY source")
+                        for name, values in expected.items():
+                            actual = frame.get(name)
+                            if actual is None or actual.shape != values.shape:
+                                mismatch(f"frame {index} {name} missing or wrong shape")
+                                continue
+                            with np.errstate(over="ignore", invalid="ignore"):
+                                delta = float(np.max(np.abs(np.subtract(actual, values, dtype=np.longdouble))))
+                            if not math.isfinite(delta):
+                                mismatch(f"frame {index} {name} has nonfinite difference")
+                                continue
+                            max_diffs[name] = max(max_diffs.get(name, 0.0), delta)
+                            if delta > (0.0 if name == "atom_types" else atol):
+                                mismatch(f"frame {index} {name} differs from NPY source")
+                        compared += 1
+    except (lmdb.Error, *decode_errors) as exc:
+        mismatch(str(exc) or "invalid LMDB or metadata")
+    if manifest_sha256(Path(manifest)) != source_digest:
+        mismatch("manifest changed during comparison")
     report = {
-        "status": "PASS" if not errors else "FAIL",
+        "status": "FAIL" if errors else "PASS",
         "valid": not errors,
         "manifest": str(Path(manifest).expanduser().resolve()),
         "lmdb": str(lmdb_path),
         "systems": len(rows),
+        "frames_expected": expected_frames,
         "frames_compared": compared,
+        "max_frames_per_system": max_frames_per_system,
         "atol": float(atol),
         "max_abs_difference": dict(sorted(max_diffs.items())),
-        "errors": errors[: int(max_errors)],
+        "errors": errors,
     }
-    if output:
-        write_json(Path(output), report)
+    if output is not None:
+        write_new_json(output, report)
     return report
 
 
@@ -519,23 +617,24 @@ def write_force_lmdb(
     type_map: Sequence[str],
     nframes: int,
     natoms: int,
+    *,
+    provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Write positive linear atom_pref weights and forces, without energy labels."""
-    if (
-        nframes <= 0
-        or natoms <= 0
-        or not type_map
-        or len(set(type_map)) != len(type_map)
-    ):
-        raise ValueError("nonempty frames, atoms and unique type_map are required")
-    output = Path(output).resolve()
+    import numpy as np
+
+    _check_type_map(type_map)
+    if type(nframes) is not int or type(natoms) is not int or nframes <= 0 or natoms <= 0:
+        raise ValueError("nframes and natoms must be positive integers")
+    output = _new_path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     lmdb, msgpack = _dependencies()
     staging = _atomic_staging_path(output)
     env = None
+    staging.mkdir()
     try:
         env = lmdb.open(
-            str(staging), map_size=max(64 * 1024**2, nframes * natoms * 128)
+            str(staging), map_size=max(64 * 1024**2, nframes * (1024 + natoms * 128))
         )
         count = 0
         with env.begin(write=True) as txn:
@@ -555,7 +654,7 @@ def write_force_lmdb(
                     or np.any(types >= len(type_map))
                 ):
                     raise ValueError("atom_types shape or indices are invalid")
-                frame_counts = np.bincount(types, minlength=len(type_map)).tolist()
+                frame_counts = np.bincount(types.astype(np.intp, copy=False), minlength=len(type_map)).tolist()
                 if counts is None:
                     counts = frame_counts
                 elif counts != frame_counts:
@@ -593,13 +692,17 @@ def write_force_lmdb(
         report = validate_lmdb(staging, full=True)
         if not report["valid"]:
             raise ValueError("; ".join(report["errors"][:5]))
-        staging.rename(output)
+        if provenance is not None:
+            write_new_json(staging / "nnpgen-provenance.json", provenance)
+        staging.rename(_new_path(output))
         report["input"] = str(output)
         return report
-    except BaseException:
+    except BaseException as exc:
         if env is not None:
             env.close()
         shutil.rmtree(staging, ignore_errors=True)
+        if isinstance(exc, lmdb.Error):
+            raise ValueError(f"force-only LMDB write failed: {exc}") from exc
         raise
 
 
@@ -613,8 +716,8 @@ def add_convert_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def run_convert(args: argparse.Namespace) -> Dict[str, Any]:
-    if float(args.map_size_gib) < 0:
-        raise ValueError("map-size-gib must be non-negative")
+    if not math.isfinite(args.map_size_gib) or args.map_size_gib < 0:
+        raise ValueError("map-size-gib must be finite and non-negative")
     size = int(float(args.map_size_gib) * 1024**3) if float(args.map_size_gib) else 0
     report = convert_npy_to_lmdb(args.manifest, args.output, args.report, args.type_map, args.max_frames_per_system, size)
     print(json.dumps(report, indent=2, sort_keys=True))
@@ -631,7 +734,7 @@ def add_validate_arguments(parser: argparse.ArgumentParser) -> None:
 def run_validate(args: argparse.Namespace) -> Dict[str, Any]:
     report = validate_lmdb(args.input_path, args.full, args.sample_frames)
     if args.output:
-        write_json(args.output, report)
+        write_new_json(_new_path(args.output), report)
     print(json.dumps(report, indent=2, sort_keys=True))
     if not report["valid"]:
         raise ValueError("LMDB validation failed: " + "; ".join(report["errors"]))
@@ -643,11 +746,15 @@ def add_compare_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--lmdb", dest="lmdb_path", type=Path, required=True, help="LMDB directory to compare.")
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON comparison report.")
     parser.add_argument("--atol", type=float, default=0.0, help="Absolute tolerance for floating-point fields.")
+    parser.add_argument("--max-frames-per-system", type=int, default=0,
+                        help="Match the conversion cap explicitly; 0 compares all source frames.")
     parser.add_argument("--max-errors", type=int, default=10, help="Maximum mismatch messages to retain.")
 
 
 def run_compare(args: argparse.Namespace) -> Dict[str, Any]:
-    report = compare_npy_lmdb(args.manifest, args.lmdb_path, args.output, args.atol, args.max_errors)
+    report = compare_npy_lmdb(
+        args.manifest, args.lmdb_path, args.output, args.atol, args.max_errors, args.max_frames_per_system
+    )
     print(json.dumps(report, indent=2, sort_keys=True))
     if not report["valid"]:
         raise ValueError("NPY/LMDB comparison failed: " + "; ".join(report["errors"]))

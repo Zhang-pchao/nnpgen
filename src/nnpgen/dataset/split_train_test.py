@@ -1,4 +1,5 @@
-#!/usr/bin/env python3
+"""Plan and write deterministic per-set splits for fixed-type Deep Potential data."""
+
 import argparse
 import datetime
 import hashlib
@@ -6,339 +7,278 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
+import uuid
+from contextlib import ExitStack
 from pathlib import Path
-
-import numpy as np
 
 from ..config import DEFAULT_REMOTE_HOST, RUN_ROOT
 
 
-def _now():
-    return datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
-
-
-def _run(cmd):
-    return subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
-
-
-def _stable_int(s):
-    h = hashlib.md5(str(s).encode('utf-8')).hexdigest()[:8]
-    return int(h, 16)
-
-
-def _ensure_dir(p):
-    Path(p).mkdir(parents=True, exist_ok=True)
-
-
-def _write_raw(path, arr):
-    _ensure_dir(Path(path).parent)
-    np.savetxt(str(path), arr)
-
-
-def _copy_if_exists(src, dst):
-    sp = Path(src)
-    if sp.exists():
-        _ensure_dir(Path(dst).parent)
-        shutil.copy2(str(sp), str(dst))
-
-
 def _split_indices(n, ratio, seed):
-    if n <= 1:
-        return np.arange(n, dtype=int), np.array([], dtype=int)
+    import numpy as np
 
-    n_test = int(round(n * ratio))
-    if n_test < 1:
-        n_test = 1
-    if n_test >= n:
-        n_test = n - 1
-
-    idx = np.arange(n, dtype=int)
-    rng = np.random.RandomState(int(seed) % (2 ** 32 - 1))
-    rng.shuffle(idx)
-    test_idx = np.sort(idx[:n_test])
-    train_idx = np.sort(idx[n_test:])
-    return train_idx, test_idx
+    if n < 2 or not 0 < ratio < 1:
+        raise ValueError("need at least two frames per set and 0 < test-ratio < 1")
+    count = max(1, min(n - 1, round(n * ratio)))
+    indices = np.random.RandomState(seed % (2**32 - 1)).permutation(n)
+    return np.sort(indices[count:]), np.sort(indices[:count])
 
 
-def _save_group_split(
-    src_group_root,
-    src_set_dir,
-    train_group_root,
-    test_group_root,
-    test_ratio,
-    base_seed,
-    write_train=True,
-    seed_key=None,
-):
-    energy = np.load(str(src_set_dir / 'energy.npy'))
-    box = np.load(str(src_set_dir / 'box.npy'))
-    coord = np.load(str(src_set_dir / 'coord.npy'))
-    force = np.load(str(src_set_dir / 'force.npy'))
-    virial_path = src_set_dir / 'virial.npy'
-    virial = np.load(str(virial_path)) if virial_path.exists() else None
+def _plan_set(group, folder, test_ratio, base_seed, seed_key):
+    from .manifest import OPTIONAL_ARRAYS, REQUIRED_ARRAYS, _read_type_metadata, _validate_set_arrays
 
-    n = int(energy.shape[0])
-    if n < 2:
-        raise ValueError('each source set needs at least two frames for train/test splitting')
-    arrays = [energy, box, coord, force] + ([] if virial is None else [virial])
-    if any(a.shape[0] != n or not np.isfinite(a).all() for a in arrays):
-        raise ValueError('all labels and geometry must have matching frame counts and finite values')
-    group_key = str(seed_key if seed_key is not None else Path(src_group_root).name)
-    seed = int(base_seed) + _stable_int(group_key)
-    train_idx, test_idx = _split_indices(n, float(test_ratio), seed)
-
-    test_set = Path(test_group_root) / src_set_dir.name
-    _ensure_dir(test_set)
-
-    # Write npy subsets
-    if write_train:
-        train_set = Path(train_group_root) / src_set_dir.name
-        _ensure_dir(train_set)
-        np.save(str(train_set / 'energy.npy'), energy[train_idx])
-        np.save(str(train_set / 'box.npy'), box[train_idx])
-        np.save(str(train_set / 'coord.npy'), coord[train_idx])
-        np.save(str(train_set / 'force.npy'), force[train_idx])
-        if virial is not None:
-            np.save(str(train_set / 'virial.npy'), virial[train_idx])
-
-    np.save(str(test_set / 'energy.npy'), energy[test_idx])
-    np.save(str(test_set / 'box.npy'), box[test_idx])
-    np.save(str(test_set / 'coord.npy'), coord[test_idx])
-    np.save(str(test_set / 'force.npy'), force[test_idx])
-    if virial is not None:
-        np.save(str(test_set / 'virial.npy'), virial[test_idx])
-
-    # RAW arrays are assembled across all emitted sets by the caller.
-    # Copy atom type metadata
-    if write_train:
-        _copy_if_exists(Path(src_group_root) / 'type.raw', Path(train_group_root) / 'type.raw')
-        _copy_if_exists(Path(src_group_root) / 'type_map.raw', Path(train_group_root) / 'type_map.raw')
-    _copy_if_exists(Path(src_group_root) / 'type.raw', Path(test_group_root) / 'type.raw')
-    _copy_if_exists(Path(src_group_root) / 'type_map.raw', Path(test_group_root) / 'type_map.raw')
-
+    fields = {p.stem for p in folder.glob("*.npy")}
+    extra = fields.difference(REQUIRED_ARRAYS + OPTIONAL_ARRAYS)
+    if extra:
+        raise ValueError(f"unsupported NPY fields in {folder}: {sorted(extra)}")
+    extra_raw = {p.stem for p in group.glob("*.raw")}.difference(fields, {"type", "type_map"})
+    if extra_raw:
+        raise ValueError(f"unsupported RAW fields in {group}: {sorted(extra_raw)}")
+    if (group / "nopbc").exists():
+        raise ValueError(f"nonperiodic systems are not supported: {group}")
+    types = _read_type_metadata(group)
+    if not types["natoms"]:
+        raise ValueError(f"empty atom types: {group}")
+    info = _validate_set_arrays(folder, types["natoms"])
+    if any(info["nonfinite"].values()):
+        raise ValueError(f"non-finite data in {folder}")
+    # Retain the previous deterministic split for a given relative key.
+    seed = base_seed + int(hashlib.md5(seed_key.encode("utf-8")).hexdigest()[:8], 16)
+    train, test = _split_indices(info["frames"], test_ratio, seed)
     return {
-        'group': str(src_group_root),
-        'set_dir': str(src_set_dir),
-        'frames_total': n,
-        'frames_train': int(len(train_idx)),
-        'frames_test': int(len(test_idx)),
-        'seed': int(seed),
+        "group": str(group),
+        "set_dir": str(folder),
+        "fields": sorted(fields),
+        "frames_total": info["frames"],
+        "frames_train": len(train),
+        "frames_test": len(test),
+        "test_indices": test.tolist(),
+        "seed": seed,
     }
 
 
-def _list_dataset_dirs(local_source_root):
-    root = Path(local_source_root)
-    ds = []
-    for p in sorted(root.iterdir()):
-        if not p.is_dir():
-            continue
-        if p.name.startswith('_'):
-            continue
-        ds.append(p)
-    return ds
+def _save_group_split(src_group_root, src_set_dir, train_group_root, test_group_root,
+                      test_ratio, base_seed, write_train=True, seed_key=None, plan=None):
+    import numpy as np
 
+    if plan is None:
+        plan = _plan_set(src_group_root, src_set_dir, test_ratio, base_seed,
+                         str(seed_key if seed_key is not None else src_group_root.name))
+    test = np.asarray(plan["test_indices"], dtype=int)
+    sides = [(test_group_root, test)]
+    if write_train:
+        train = np.ones(plan["frames_total"], dtype=bool)
+        train[test] = False
+        sides.append((train_group_root, train))
 
-def _list_set_dirs(dataset_dir):
-    return sorted(dataset_dir.glob('**/set.*'))
+    for group, index in sides:
+        dest = group / src_set_dir.name
+        dest.mkdir(parents=True)
+        for name in ("type.raw", "type_map.raw"):
+            if not (group / name).exists():
+                shutil.copy2(src_group_root / name, group / name)
+        # Append in deterministic set order without loading all sets into memory.
+        for name in plan["fields"]:
+            array = np.load(src_set_dir / (name + ".npy"), mmap_mode="r")[index]
+            np.save(dest / (name + ".npy"), array)
+            with (group / (name + ".raw")).open("a", encoding="utf-8") as handle:
+                np.savetxt(handle, array.reshape(len(array), -1))
+    return plan
 
 
 def _read_group_list(group_list_path, local_source_root):
-    """Read ``source_group<TAB>output_relative_group`` selections."""
+    """Read source and relative output paths from a one- or two-column TSV."""
     rows = []
-    for raw_line in Path(group_list_path).read_text().splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith('#'):
+    for line in Path(group_list_path).read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
-        fields = line.split('\t', 1)
-        source = Path(fields[0].strip())
-        if not source.is_absolute():
-            source = Path(local_source_root) / source
-        output = Path(fields[1].strip()) if len(fields) == 2 else Path(source.name)
-        if output.is_absolute() or '..' in output.parts:
-            raise ValueError('group-list output path must be relative: {0}'.format(output))
+        fields = [value.strip() for value in line.split("\t")]
+        if len(fields) > 2 or not all(fields):
+            raise ValueError(f"invalid group-list row: {line!r}")
+        source = Path(local_source_root) / Path(fields[0]).expanduser()
+        output = Path(fields[1]) if len(fields) == 2 else Path(source.name)
+        if output.is_absolute() or ".." in output.parts:
+            raise ValueError(f"group-list output path must be relative: {output}")
         rows.append((source, output))
     return rows
 
 
-def main():
-    ap = argparse.ArgumentParser(description='Split Deep Potential datasets into train/test roots')
-    ap.add_argument('--remote-host', default=DEFAULT_REMOTE_HOST)
-    ap.add_argument('--remote-root', default='')
-    ap.add_argument('--local-source-root', default=str(RUN_ROOT / 'dp_source_cache'))
-    ap.add_argument('--train-root', default=str(RUN_ROOT / 'dp_train_data'))
-    ap.add_argument('--test-root', default=str(RUN_ROOT / 'dp_test_data'))
-    ap.add_argument('--test-ratio', type=float, default=0.05)
-    ap.add_argument('--seed', type=int, default=0)
-    ap.add_argument('--sync-source', action='store_true', default=False)
-    ap.add_argument('--no-sync-source', dest='sync_source', action='store_false')
-    ap.add_argument('--clean-target', action='store_true', default=False)
-    ap.add_argument('--no-clean-target', dest='clean_target', action='store_false')
-    ap.add_argument('--group-list', default='', help='TSV of source group and relative output group')
-    ap.add_argument('--test-only', action='store_true', help='Write only the test side; do not create train subsets')
-    ap.add_argument('--summary-path', default=str(RUN_ROOT / 'dp_train_test_split_summary.json'))
-    args = ap.parse_args()
+def _overlap(a, b):
+    return a == b or a in b.parents or b in a.parents
 
-    if args.test_ratio <= 0 or args.test_ratio >= 1:
-        raise ValueError('test-ratio must be between 0 and 1')
 
-    local_source_root = Path(args.local_source_root)
-    train_root = Path(args.train_root)
-    test_root = Path(args.test_root)
+def _check_paths(source, destinations, selections, clean):
+    protected = [source] + [path.resolve() for path in selections]
+    for i, path in enumerate(destinations):
+        if path.is_symlink():
+            raise ValueError(f"refusing symlink output: {path}")
+        target = path.resolve()
+        if any(_overlap(target, other) for other in protected):
+            raise ValueError(f"source and output paths must not overlap: {path}")
+        if any(_overlap(target, other.resolve()) for other in destinations[:i]):
+            raise ValueError(f"train, test and summary paths must not overlap: {path}")
+        if target in (Path.cwd(), Path.home()) or target in Path.cwd().parents or (target / ".git").exists():
+            raise ValueError(f"refusing to replace a working directory or repository: {path}")
+        if target.exists():
+            if not clean:
+                raise FileExistsError(f"output exists: {path}. Choose a new path or pass --clean-target to back it up.")
+            if not (target.is_file() if i == len(destinations) - 1 else target.is_dir()):
+                raise ValueError(f"unexpected output type: {path}")
 
-    source = local_source_root.resolve()
-    targets = [test_root.resolve()] + ([] if args.test_only else [train_root.resolve()])
-    for i, target in enumerate(targets):
-        if target == source or target in source.parents or source in target.parents:
-            raise ValueError('source and output roots must not overlap')
-        if any(target == other or target in other.parents or other in target.parents for other in targets[:i]):
-            raise ValueError('train and test roots must not overlap')
-        if target.exists() and not args.clean_target:
-            raise FileExistsError('output exists; choose a new root or explicitly use --clean-target: ' + str(target))
+
+def _plan(args, selections, destinations):
+    from .manifest import discover_groups
+
+    rows, seen, outputs = [], set(), set()
+    stats = {}
+    for root, prefix in selections:
+        root = root.resolve()
+        for group in discover_groups([root]):
+            rel = group.relative_to(root)
+            folders = sorted(p for p in group.glob("set.*") if p.is_dir())
+            if not folders:
+                raise ValueError(f"no set.* directories found under {group}")
+            output = prefix / rel
+            if group in seen:
+                raise ValueError(f"duplicate source group: {group}")
+            if any(_overlap(output, other) for other in outputs):
+                raise ValueError(f"overlapping output groups: {output}")
+            seen.add(group)
+            outputs.add(output)
+            dataset = output.parts[0] if output.parts else root.name
+            totals = stats.setdefault(dataset, dict(dataset=dataset, groups=0, sets=0,
+                                                      frames_total=0, frames_train=0, frames_test=0))
+            totals["groups"] += 1
+            previous = None
+            for folder in folders:
+                for item in (folder, group / "type.raw", group / "type_map.raw", *folder.glob("*.npy")):
+                    if any(_overlap(item.resolve(), target.resolve()) for target in destinations):
+                        raise ValueError(f"selected source and output paths overlap: {item}")
+                row = _plan_set(group, folder, args.test_ratio, args.seed, (output / folder.name).as_posix())
+                if previous is not None and previous != row["fields"]:
+                    raise ValueError(f"inconsistent NPY fields across sets: {group}")
+                previous = row["fields"]
+                row.update(dataset=dataset, output_group=str(output),
+                           relative_group=str(Path(*output.parts[1:])))
+                rows.append(row)
+                totals["sets"] += 1
+                for key in ("frames_total", "frames_train", "frames_test"):
+                    totals[key] += row[key]
+    if not rows:
+        raise ValueError("no selected dataset groups found")
+    totals = {k: sum(s[k] for s in stats.values())
+              for k in ("groups", "sets", "frames_total", "frames_train", "frames_test")}
+    totals["datasets"] = len(stats)
+    return dict(schema="nnpgen.split.v1", created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                local_source_root=str(args.source), remote_host=args.remote_host, remote_root=args.remote_root,
+                train_root=str(args.train_root), test_root=str(args.test_root), summary_path=str(args.summary_path),
+                group_list=str(args.group_list or ""), test_only=args.test_only, dry_run=args.dry_run,
+                test_ratio=args.test_ratio, seed=args.seed, datasets=list(stats.values()), totals=totals,
+                groups=rows, backups={})
+
+
+def _sync_source(args):
+    if args.dry_run:
+        raise ValueError("--dry-run requires local input. Omit --sync-source to inspect a local dataset.")
+    if not args.remote_host or not args.remote_root:
+        raise ValueError("--sync-source requires --remote-host and --remote-root")
+    if args.source.exists() or args.source.is_symlink():
+        raise FileExistsError(f"--sync-source needs a fresh cache path: {args.source}")
+    args.source.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.source.parent, prefix=".nnpgen-sync-") as tmp:
+        cache = Path(tmp) / "input"
+        cache.mkdir()
+        subprocess.run(["rsync", "-az", "--safe-links", "--protect-args", "--exclude", "_nnpgen_tools",
+                        "--", f"{args.remote_host}:{args.remote_root.rstrip('/')}/", str(cache) + "/"], check=True)
+        cache.rename(args.source)
+
+
+def _publish(staged, backups):
+    moved, installed = {}, []
+    try:
+        for target, temporary in staged.items():
+            if target.is_symlink():
+                raise ValueError(f"refusing symlink output: {target}")
+            if target.exists():
+                if target not in backups:
+                    raise FileExistsError(target)
+                target.rename(backups[target])
+                moved[target] = backups[target]
+            temporary.rename(target)
+            installed.append(target)
+    except BaseException:
+        # Each rename is local to one filesystem. Restore earlier destinations
+        # if promotion of another directory or of the summary fails.
+        for path in reversed(installed):
+            path.rename(staged[path])
+        for path, backup in moved.items():
+            backup.rename(path)
+        raise
+
+
+def _write(args, destinations, report):
+    with ExitStack() as stack:
+        staged = {}
+        for path in destinations:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            work = stack.enter_context(tempfile.TemporaryDirectory(dir=path.parent, prefix=".nnpgen-split-"))
+            staged[path] = Path(work) / "result"
+        for row in report["groups"]:
+            rel = Path(row["output_group"])
+            _save_group_split(Path(row["group"]), Path(row["set_dir"]),
+                              None if args.test_only else staged[args.train_root] / rel,
+                              staged[args.test_root] / rel, args.test_ratio, args.seed,
+                              write_train=not args.test_only, plan=row)
+        backups = {}
+        if args.clean_target:
+            suffix = ".backup-" + uuid.uuid4().hex
+            backups = {p: p.with_name(p.name + suffix) for p in destinations if p.exists()}
+        report["backups"] = {str(k): str(v) for k, v in backups.items()}
+        staged[args.summary_path].write_text(json.dumps(report, indent=2, sort_keys=True) + "\n",
+                                             encoding="utf-8")
+        _publish(staged, backups)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--remote-host", default=DEFAULT_REMOTE_HOST)
+    parser.add_argument("--remote-root", default="")
+    parser.add_argument("--source-root", "--local-source-root", dest="source", type=Path,
+                        default=RUN_ROOT / "dp_source_cache", help="One DP system or tree of systems.")
+    parser.add_argument("--train-root", type=Path, default=RUN_ROOT / "dp_train_data")
+    parser.add_argument("--test-root", type=Path, default=RUN_ROOT / "dp_test_data")
+    parser.add_argument("--test-ratio", type=float, default=0.05, help="Test fraction within each set.")
+    parser.add_argument("--seed", type=int, default=0, help="Base random seed.")
+    parser.add_argument("--sync-source", action=argparse.BooleanOptionalAction, default=False,
+                        help="Fetch with rsync into a fresh source cache before splitting.")
+    parser.add_argument("--clean-target", action=argparse.BooleanOptionalAction, default=False,
+                        help="Replace existing outputs only after staging. Retain sibling backups.")
+    parser.add_argument("--group-list", type=Path, help="TSV with source group and optional relative output group.")
+    parser.add_argument("--test-only", action="store_true", help="Write only test subsets.")
+    parser.add_argument("--summary-path", type=Path, default=RUN_ROOT / "dp_train_test_split_summary.json",
+                        help="JSON report including zero-based per-set test indices.")
+    parser.add_argument("--dry-run", action="store_true", help="Validate local inputs and print JSON without writes.")
+    args = parser.parse_args(argv)
+    if not 0 < args.test_ratio < 1:
+        raise ValueError("test-ratio must be between 0 and 1")
+    for key in ("source", "train_root", "test_root", "summary_path", "group_list"):
+        if getattr(args, key) is not None:
+            setattr(args, key, getattr(args, key).expanduser())
+    destinations = ([] if args.test_only else [args.train_root]) + [args.test_root, args.summary_path]
+    selections = _read_group_list(args.group_list, args.source) if args.group_list else [(args.source, Path("."))]
+    protected = [root for root, _ in selections] + ([args.group_list] if args.group_list else [])
+    _check_paths(args.source.resolve(), destinations, protected, args.clean_target)
     if args.sync_source:
-        if not args.remote_host or not args.remote_root:
-            raise ValueError('--sync-source requires --remote-host and --remote-root')
-        _ensure_dir(local_source_root)
-        rsync_cmd = [
-            'rsync', '-az', '--exclude', '_nnpgen_tools',
-            '{0}:{1}/'.format(args.remote_host, args.remote_root),
-            str(local_source_root) + '/'
-        ]
-        _run(rsync_cmd)
-
-    requests = []
-    if args.group_list:
-        for source_group, output_group in _read_group_list(args.group_list, local_source_root):
-            set_dirs = _list_set_dirs(source_group)
-            if not set_dirs:
-                raise RuntimeError('No set.* directories found in selected group: {0}'.format(source_group))
-            dataset_name = output_group.parts[0] if output_group.parts else source_group.name
-            for src_set in set_dirs:
-                requests.append({
-                    'dataset': dataset_name,
-                    'relative_group': str(output_group.relative_to(Path(dataset_name))) if len(output_group.parts) > 1 else '.',
-                    'output_group': output_group,
-                    'source_group': src_set.parent,
-                    'source_set': src_set,
-                })
-    else:
-        datasets = _list_dataset_dirs(local_source_root)
-        if not datasets:
-            raise RuntimeError('No dataset directories found in local source root: {0}'.format(local_source_root))
-        for ds in datasets:
-            for src_set in _list_set_dirs(ds):
-                src_group_root = src_set.parent
-                rel_group = src_group_root.relative_to(ds)
-                requests.append({
-                    'dataset': ds.name,
-                    'relative_group': str(rel_group),
-                    'output_group': Path(ds.name) / rel_group,
-                    'source_group': src_group_root,
-                    'source_set': src_set,
-                })
-
-    if not requests:
-        raise RuntimeError('No selected dataset groups found')
-
-    destinations = set()
-    for request in requests:
-        key = (str(request['output_group']), request['source_set'].name)
-        if key in destinations:
-            raise ValueError('duplicate output set: ' + str(key))
-        destinations.add(key)
-        folder = request['source_set']
-        actual_source = request['source_group'].resolve()
-        for target in targets:
-            if target == actual_source or target in actual_source.parents or actual_source in target.parents:
-                raise ValueError('selected source and output roots must not overlap')
-        arrays = [np.load(folder / (name + '.npy'), mmap_mode='r') for name in ('energy', 'box', 'coord', 'force')]
-        virial = folder / 'virial.npy'
-        if virial.exists():
-            arrays.append(np.load(virial, mmap_mode='r'))
-        n = len(arrays[0])
-        if n < 2 or any(len(a) != n or not np.isfinite(a).all() for a in arrays):
-            raise ValueError('source arrays must contain at least two finite aligned frames: ' + str(folder))
-
-    if args.clean_target:
-        if not args.test_only and train_root.exists():
-            shutil.rmtree(str(train_root))
-        if test_root.exists():
-            shutil.rmtree(str(test_root))
-    if not args.test_only:
-        _ensure_dir(train_root)
-    _ensure_dir(test_root)
-
-    split_rows = []
-    dataset_stats = {}
-
-    for request in requests:
-        output_group = Path(request['output_group'])
-        train_group_root = train_root / output_group
-        test_group_root = test_root / output_group
-        row = _save_group_split(
-            src_group_root=request['source_group'],
-            src_set_dir=request['source_set'],
-            train_group_root=train_group_root,
-            test_group_root=test_group_root,
-            test_ratio=args.test_ratio,
-            base_seed=args.seed,
-            write_train=not args.test_only,
-            seed_key=str(output_group / request["source_set"].name),
-        )
-        row['dataset'] = request['dataset']
-        row['relative_group'] = request['relative_group']
-        split_rows.append(row)
-        stats = dataset_stats.setdefault(request['dataset'], {'dataset': request['dataset'], 'groups': 0, 'frames_total': 0, 'frames_train': 0, 'frames_test': 0})
-        stats['groups'] += 1
-        stats['frames_total'] += row['frames_total']
-        stats['frames_train'] += row['frames_train']
-        stats['frames_test'] += row['frames_test']
-
-    for root in ([test_root] if args.test_only else [train_root, test_root]):
-        for group in sorted(set(root / Path(row['output_group']) for row in requests)):
-            sets = sorted(group.glob('set.*'))
-            for name in ('energy', 'box', 'coord', 'force', 'virial'):
-                paths = [d / (name + '.npy') for d in sets]
-                present = [p for p in paths if p.exists()]
-                if not present:
-                    continue
-                if len(present) != len(paths):
-                    raise ValueError('inconsistent field across sets: ' + name)
-                values = np.concatenate([np.load(p) for p in paths], axis=0)
-                _write_raw(group / (name + '.raw'), values.reshape(len(values), -1))
-
-    dataset_rows = list(dataset_stats.values())
-
-    summary = {
-        'created_at': _now(),
-        'remote_host': args.remote_host,
-        'remote_root': args.remote_root,
-        'local_source_root': str(local_source_root),
-        'train_root': str(train_root),
-        'test_root': str(test_root),
-        'test_ratio': float(args.test_ratio),
-        'seed': int(args.seed),
-        'group_list': str(args.group_list) if args.group_list else '',
-        'test_only': bool(args.test_only),
-        'datasets': dataset_rows,
-        'totals': {
-            'datasets': len(dataset_rows),
-            'groups': int(sum(d['groups'] for d in dataset_rows)),
-            'frames_total': int(sum(d['frames_total'] for d in dataset_rows)),
-            'frames_train': int(sum(d['frames_train'] for d in dataset_rows)),
-            'frames_test': int(sum(d['frames_test'] for d in dataset_rows)),
-        },
-        'groups': split_rows,
-    }
-
-    sp = Path(args.summary_path)
-    _ensure_dir(sp.parent)
-    sp.write_text(json.dumps(summary, indent=2, sort_keys=True) + '\n')
-
-    print(json.dumps(summary['totals'], indent=2, sort_keys=True))
-    for d in dataset_rows:
-        print('{dataset}: groups={groups} total={frames_total} train={frames_train} test={frames_test}'.format(**d))
-    print('[Saved] {0}'.format(sp))
+        _sync_source(args)
+    report = _plan(args, selections, destinations)
+    if args.dry_run:
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return
+    _write(args, destinations, report)
+    print(json.dumps(report["totals"], indent=2, sort_keys=True))
+    print(f"[Saved] {args.summary_path}")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

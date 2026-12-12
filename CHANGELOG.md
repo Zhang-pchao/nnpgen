@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.4.0 — 2026-12-12
+
+Read the [upgrade guide](docs/upgrade-0.4.md) before changing an existing workflow.
+
+### Installation and first use
+
+- Add `--version`, offline `doctor` checks, and an end-to-end synthetic `demo`.
+- Make command help available without numerical extras. Test base and LMDB
+  wheel installations from outside the source tree. Use one version source.
+- Apply project settings before constructing command defaults and reject unknown keys.
+
+### Data and evaluation
+
+- Add relocatable manifests, atom type checksums, stricter NPY and LMDB validation,
+  explicit prefix comparison and staged force-only provenance.
+- Plan splits without writes, retain backups on replacement, accept arbitrary system
+  names in fine-tuning input generation and check for shared train/validation systems.
+- Validate complete ordered compositions for VASP, use the bundled PBS converter
+  and omit missing energy labels in EXTXYZ.
+- Check geometry for label comparisons and handle both MPI timing column layouts.
+  Keep rejected prediction batches out of saved evaluation arrays.
+
+### Defaults and migration
+
+- Require fresh outputs for affected conversion, reporting and prediction paths.
+  Remove fixed element lists and site-specific scheduler or Conda choices.
+- Correct MD command routing. Preserve structures and trajectories by default.
+  Make watchdog restart and stop behavior opt-in.
+
 ## 0.3.0 — 2026-12-02
 
 ### Added

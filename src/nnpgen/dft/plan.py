@@ -138,18 +138,18 @@ def _build_task_entry(
 
 
 def add_vasp_plan_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('--run-root', required=True, help='11-side run/<job_name> root path')
+    parser.add_argument('--run-root', required=True, help='Local run/<job_name> root path')
     parser.add_argument('--job-name', default='', help='Plan name, default: run-root name')
     parser.add_argument('--target-mode', choices=['smoke', 'run'], default='smoke')
-    parser.add_argument('--output', default='', help='Output manifest path on 11')
+    parser.add_argument('--output', default='', help='Local output manifest path')
     parser.add_argument('--max-tasks', type=int, default=2, help='Optional cap for dry-run planning')
 
     parser.add_argument('--poscar-pool-root', default=str(DEFAULT_POSCAR_POOL_ROOT))
-    parser.add_argument('--target-root-15', default=str(VASP15_ROOT))
-    parser.add_argument('--incar-template-15', default=str(VASP15_INCAR_TEMPLATE))
-    parser.add_argument('--pbs-template-15', default=str(VASP15_PBS_TEMPLATE))
-    parser.add_argument('--potcar-org-dir-15', default=str(VASP15_POTCAR_ORG_DIR))
-    parser.add_argument('--potcar-cat-dir-15', default=str(VASP15_POTCAR_CAT_DIR))
+    parser.add_argument('--target-root', '--target-root-15', dest='target_root_15', default=str(VASP15_ROOT))
+    parser.add_argument('--incar-template', '--incar-template-15', dest='incar_template_15', default=str(VASP15_INCAR_TEMPLATE))
+    parser.add_argument('--pbs-template', '--pbs-template-15', dest='pbs_template_15', default=str(VASP15_PBS_TEMPLATE))
+    parser.add_argument('--potcar-org-dir', '--potcar-org-dir-15', dest='potcar_org_dir_15', default=str(VASP15_POTCAR_ORG_DIR))
+    parser.add_argument('--potcar-cat-dir', '--potcar-cat-dir-15', dest='potcar_cat_dir_15', default=str(VASP15_POTCAR_CAT_DIR))
     parser.add_argument('--requested-ncore', type=int, default=None)
 
 

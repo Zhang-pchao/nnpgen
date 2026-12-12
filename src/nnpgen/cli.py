@@ -5,12 +5,11 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
-import runpy
 import sys
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
 
-from .config import apply_config_environment, load_config
+from . import __version__
 
 
 @dataclass(frozen=True)
@@ -40,11 +39,13 @@ def _function_runner(add_args: str, runner: str, argv: List[str], prog: str, run
             return
 
 
-def _module_runner(module: str, argv: List[str]) -> None:
+def _module_runner(module: str, argv: List[str], prog: str) -> None:
     old_argv = sys.argv[:]
-    sys.argv = [module] + argv
+    sys.argv = [prog] + argv
     try:
-        runpy.run_module(module, run_name="__main__", alter_sys=True)
+        code = importlib.import_module(module).main()
+        if isinstance(code, int) and code:
+            raise SystemExit(code)
     finally:
         sys.argv = old_argv
 
@@ -155,7 +156,7 @@ COMMANDS: Dict[str, Dict[str, CommandSpec]] = {
         "dpdata-to-extxyz": CommandSpec("Convert DP data to Extended XYZ.", module="nnpgen.dataset.dpdata_to_extxyz"),
         "vasp-to-dpdata": CommandSpec("Convert VASP OUTCAR/POSCAR outputs to DP data.", module="nnpgen.dataset.vasp_sp2dpdata"),
         "validate-dpdata": CommandSpec(
-            "Validate RAW, NPY, set.000, and type metadata.",
+            "Audit a VASP conversion summary, RAW, NPY and type metadata.",
             add_args="nnpgen.dataset.validation:add_validation_arguments",
             runner="nnpgen.dataset.validation:run_validation",
         ),
@@ -255,7 +256,18 @@ def _top_help() -> str:
     ]
     for domain in sorted(COMMANDS):
         lines.append(f"  {domain:<8} {len(COMMANDS[domain])} commands")
-    lines.extend(["", "Use 'nnpgen <domain> --help' for domain commands."])
+    lines.extend([
+        "",
+        "Getting started:",
+        "  nnpgen --version                  Show the runtime version",
+        "  nnpgen doctor [--require EXTRA]   Check this environment offline",
+        "  nnpgen demo [--output DIR]        Verify a synthetic NPY/LMDB round trip",
+        "  nnpgen config show                Show effective project settings",
+        "  nnpgen dataset inspect --help     Check your own data before conversion",
+        "",
+        "Use 'nnpgen <domain> --help' for domain commands.",
+        "Use 'nnpgen --debug ...' for full error tracebacks.",
+    ])
     return "\n".join(lines)
 
 
@@ -274,7 +286,7 @@ def _dispatch(domain: str, command: str, argv: List[str]) -> None:
         raise SystemExit(f"Unknown command: nnpgen {domain} {command}")
 
     if spec.module:
-        _module_runner(spec.module, list(spec.argv_prefix) + argv)
+        _module_runner(spec.module, list(spec.argv_prefix) + argv, f"nnpgen {domain} {command}")
         return
     if spec.add_args and spec.runner:
         _function_runner(
@@ -288,21 +300,23 @@ def _dispatch(domain: str, command: str, argv: List[str]) -> None:
     raise SystemExit(f"Command is not wired: nnpgen {domain} {command}")
 
 
-def main(argv: Optional[List[str]] = None) -> None:
-    raw = list(sys.argv[1:] if argv is None else argv)
+def _main(argv: List[str]) -> None:
+    raw = argv
     config_path = ""
     rest: List[str] = []
     i = 0
     while i < len(raw):
         item = raw[i]
         if item == "--config":
-            if i + 1 >= len(raw):
+            if i + 1 >= len(raw) or not raw[i + 1].strip():
                 raise SystemExit("--config requires a path")
             config_path = raw[i + 1]
             i += 2
             continue
         if item.startswith("--config="):
             config_path = item.split("=", 1)[1]
+            if not config_path.strip():
+                raise SystemExit("--config requires a path")
             i += 1
             continue
         rest = raw[i:]
@@ -312,12 +326,31 @@ def main(argv: Optional[List[str]] = None) -> None:
         print(_top_help())
         return
 
-    apply_config_environment(config_path or None)
-
     domain = rest[0]
+    if rest in (["--version"], ["-V"]):
+        print(f"nnpgen {__version__}")
+        return
+    if domain == "doctor":
+        from .doctor import main as doctor
+
+        doctor(rest[1:])
+        return
+    if domain == "demo":
+        from .demo import main as demo
+
+        demo(rest[1:])
+        return
+
+    if config_path:
+        from ._config_file import apply_config_environment
+
+        apply_config_environment(config_path)
+
     if domain == "config":
         if len(rest) >= 2 and rest[1] == "show":
-            cfg = load_config(config_path or None)
+            from .config import load_config
+
+            cfg = load_config()
             print(json.dumps(cfg.as_env(), indent=2, sort_keys=True))
             return
         raise SystemExit("usage: nnpgen [--config CONFIG] config show")
@@ -329,7 +362,32 @@ def main(argv: Optional[List[str]] = None) -> None:
         print(_domain_help(domain))
         return
 
-    _dispatch(domain, rest[1], rest[2:])
+    try:
+        _dispatch(domain, rest[1], rest[2:])
+    except ModuleNotFoundError as exc:
+        from .doctor import CAPABILITIES, install_hint
+
+        module = (exc.name or "").split(".")[0]
+        extras = [key for key, modules in CAPABILITIES.items() if module in modules]
+        if not extras:
+            raise
+        preferred = {"benchmark-plot": "plot", "benchmark-predict": "deepmd",
+                     "predict-poscar": "deepmd"}.get(rest[1], domain)
+        if "lmdb" in rest[1]:
+            preferred = "lmdb"
+        extra = preferred if preferred in extras else extras[0]
+        raise RuntimeError(f"{exc}. {install_hint(extra)}") from exc
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw[:1] == ["--debug"]:
+        _main(raw[1:])
+        return
+    try:
+        _main(raw)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise SystemExit(f"nnpgen: {exc}") from None
 
 
 if __name__ == "__main__":

@@ -114,7 +114,7 @@ def _collect_stage1_records(run_root: Path) -> List[Path]:
 
 
 def add_stage1_manifest_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--run-root", required=True, help="11-side run/<job_name> root")
+    parser.add_argument("--run-root", required=True, help="Local run directory")
     parser.add_argument("--source-root", required=True, help="Input xyz discovery root for this structure type")
     parser.add_argument("--structure-type", required=True, help="Structure type label used in Stage-1 manifest")
     parser.add_argument("--output", default="", help="Manifest output path under project root")

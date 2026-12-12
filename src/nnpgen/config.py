@@ -8,20 +8,14 @@ arguments.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Mapping, MutableMapping, Optional, Union
+from typing import Any, Dict, Mapping, Optional, Union
 
-try:  # Python 3.11+
-    import tomllib  # type: ignore
-except ModuleNotFoundError:  # pragma: no cover - exercised on Python 3.9/3.10
-    try:
-        import tomli as tomllib  # type: ignore
-    except ModuleNotFoundError:  # pragma: no cover - dependency-free fallback
-        tomllib = None  # type: ignore
+from ._config_file import ENV_KEYS, SCHEMA_VERSION, apply_config_environment, read_config_file
 
 
-SCHEMA_VERSION = "nnpgen.config.v1"
 PACKAGE_ROOT = Path(__file__).resolve().parent
 TEMPLATE_ROOT = PACKAGE_ROOT / "templates"
 
@@ -94,88 +88,6 @@ DEFAULT_CONFIG = NnpgenConfig(
 )
 
 
-ENV_KEYS = {
-    "paths.project_root": "NNPGEN_PROJECT_ROOT",
-    "paths.run_root": "NNPGEN_RUN_ROOT",
-    "paths.plan_root": "NNPGEN_PLAN_ROOT",
-    "paths.poscar_pool_root": "NNPGEN_POSCAR_POOL_ROOT",
-    "md.model_path": "NNPGEN_MODEL_PATH",
-    "md.conda_env": "NNPGEN_CONDA_ENV",
-    "md.template": "NNPGEN_MD_TEMPLATE",
-    "md.post_template": "NNPGEN_POST_TEMPLATE",
-    "dft.vasp_root": "NNPGEN_VASP_ROOT",
-    "dft.vasp_smoke_root": "NNPGEN_VASP_SMOKE_ROOT",
-    "dft.vasp_run_root": "NNPGEN_VASP_RUN_ROOT",
-    "dft.incar_template": "NNPGEN_VASP_INCAR_TEMPLATE",
-    "dft.pbs_template": "NNPGEN_VASP_PBS_TEMPLATE",
-    "dft.potcar_org_dir": "NNPGEN_VASP_POTCAR_ORG_DIR",
-    "dft.potcar_cat_dir": "NNPGEN_VASP_POTCAR_CAT_DIR",
-    "remote.default_host": "NNPGEN_DEFAULT_REMOTE_HOST",
-}
-
-
-def _flatten_config(data: Mapping[str, Any]) -> Dict[str, Any]:
-    flat: Dict[str, Any] = {}
-    for section, values in data.items():
-        if not isinstance(values, Mapping):
-            continue
-        for key, value in values.items():
-            flat[f"{section}.{key}"] = value
-    return flat
-
-
-def _parse_simple_toml(text: str) -> Dict[str, Any]:
-    data: Dict[str, Dict[str, Any]] = {}
-    section = ""
-    for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].strip()
-        if not line:
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            section = line[1:-1].strip()
-            data.setdefault(section, {})
-            continue
-        if "=" not in line or not section:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        data.setdefault(section, {})[key] = value
-    return data
-
-
-def read_config_file(path: Union[Path, str]) -> Dict[str, Any]:
-    config_path = Path(path).expanduser()
-    if tomllib is not None:
-        with config_path.open("rb") as handle:
-            data = tomllib.load(handle)
-    else:
-        data = _parse_simple_toml(config_path.read_text())
-    return _flatten_config(data)
-
-
-def apply_config_environment(
-    config_path: Optional[Union[Path, str]] = None,
-    env: MutableMapping[str, str] | None = None,
-) -> Dict[str, str]:
-    """Apply TOML config values to env without overriding existing variables."""
-
-    target_env = env if env is not None else os.environ
-    applied: Dict[str, str] = {}
-    if not config_path:
-        return applied
-
-    flat = read_config_file(config_path)
-    for key, env_name in ENV_KEYS.items():
-        if env_name in target_env:
-            continue
-        if key in flat and flat[key] is not None:
-            value = str(flat[key])
-            target_env[env_name] = value
-            applied[env_name] = value
-    return applied
-
-
 def load_config(
     config_path: Optional[Union[Path, str]] = None,
     cli_overrides: Optional[Mapping[str, Any]] = None,
@@ -183,7 +95,7 @@ def load_config(
 ) -> NnpgenConfig:
     """Load config with precedence: CLI > environment > TOML file > defaults."""
 
-    source_env: Dict[str, str] = dict(env or os.environ)
+    source_env: Dict[str, str] = dict(os.environ if env is None else env)
     if config_path:
         flat = read_config_file(config_path)
         for key, env_name in ENV_KEYS.items():
@@ -202,22 +114,26 @@ def load_config(
             return str(overrides[attr])
         return source_env.get(env_name, default)
 
+    project = pick_path("project_root", "NNPGEN_PROJECT_ROOT", Path.cwd())
+    vasp = pick_path("vasp_root", "NNPGEN_VASP_ROOT", project / "remote_vasp")
+    template = vasp / "template"
+
     return NnpgenConfig(
-        project_root=pick_path("project_root", "NNPGEN_PROJECT_ROOT", DEFAULT_CONFIG.project_root),
-        run_root=pick_path("run_root", "NNPGEN_RUN_ROOT", DEFAULT_CONFIG.run_root),
-        plan_root=pick_path("plan_root", "NNPGEN_PLAN_ROOT", DEFAULT_CONFIG.plan_root),
-        poscar_pool_root=pick_path("poscar_pool_root", "NNPGEN_POSCAR_POOL_ROOT", DEFAULT_CONFIG.poscar_pool_root),
-        model_path=pick_path("model_path", "NNPGEN_MODEL_PATH", DEFAULT_CONFIG.model_path),
+        project_root=project,
+        run_root=pick_path("run_root", "NNPGEN_RUN_ROOT", project / "runs"),
+        plan_root=pick_path("plan_root", "NNPGEN_PLAN_ROOT", project / "plans"),
+        poscar_pool_root=pick_path("poscar_pool_root", "NNPGEN_POSCAR_POOL_ROOT", project / "poscar_pool"),
+        model_path=pick_path("model_path", "NNPGEN_MODEL_PATH", project / "models" / "mace.model"),
         conda_env=pick_str("conda_env", "NNPGEN_CONDA_ENV", DEFAULT_CONFIG.conda_env),
         md_template=pick_path("md_template", "NNPGEN_MD_TEMPLATE", DEFAULT_CONFIG.md_template),
         post_template=pick_path("post_template", "NNPGEN_POST_TEMPLATE", DEFAULT_CONFIG.post_template),
-        vasp_root=pick_path("vasp_root", "NNPGEN_VASP_ROOT", DEFAULT_CONFIG.vasp_root),
-        vasp_smoke_root=pick_path("vasp_smoke_root", "NNPGEN_VASP_SMOKE_ROOT", DEFAULT_CONFIG.vasp_smoke_root),
-        vasp_run_root=pick_path("vasp_run_root", "NNPGEN_VASP_RUN_ROOT", DEFAULT_CONFIG.vasp_run_root),
-        vasp_incar_template=pick_path("vasp_incar_template", "NNPGEN_VASP_INCAR_TEMPLATE", DEFAULT_CONFIG.vasp_incar_template),
-        vasp_pbs_template=pick_path("vasp_pbs_template", "NNPGEN_VASP_PBS_TEMPLATE", DEFAULT_CONFIG.vasp_pbs_template),
-        vasp_potcar_org_dir=pick_path("vasp_potcar_org_dir", "NNPGEN_VASP_POTCAR_ORG_DIR", DEFAULT_CONFIG.vasp_potcar_org_dir),
-        vasp_potcar_cat_dir=pick_path("vasp_potcar_cat_dir", "NNPGEN_VASP_POTCAR_CAT_DIR", DEFAULT_CONFIG.vasp_potcar_cat_dir),
+        vasp_root=vasp,
+        vasp_smoke_root=pick_path("vasp_smoke_root", "NNPGEN_VASP_SMOKE_ROOT", vasp / "smoke"),
+        vasp_run_root=pick_path("vasp_run_root", "NNPGEN_VASP_RUN_ROOT", vasp / "run"),
+        vasp_incar_template=pick_path("vasp_incar_template", "NNPGEN_VASP_INCAR_TEMPLATE", template / "incar" / "INCAR"),
+        vasp_pbs_template=pick_path("vasp_pbs_template", "NNPGEN_VASP_PBS_TEMPLATE", template / "script" / "vasp.pbs"),
+        vasp_potcar_org_dir=pick_path("vasp_potcar_org_dir", "NNPGEN_VASP_POTCAR_ORG_DIR", template / "potcar" / "org"),
+        vasp_potcar_cat_dir=pick_path("vasp_potcar_cat_dir", "NNPGEN_VASP_POTCAR_CAT_DIR", template / "potcar" / "cat"),
         default_remote_host=pick_str("default_remote_host", "NNPGEN_DEFAULT_REMOTE_HOST", DEFAULT_CONFIG.default_remote_host),
     )
 
@@ -245,22 +161,27 @@ DEFAULT_FRAME_STRIDE = int(_str_from_env("NNPGEN_DEFAULT_FRAME_STRIDE", "1"))
 DEFAULT_FRAME_START = int(_str_from_env("NNPGEN_DEFAULT_FRAME_START", "0"))
 DEFAULT_FRAME_MAX = None
 
-DEFAULT_PARTITION = _str_from_env("NNPGEN_DEFAULT_PARTITION", "standard")
-DEFAULT_QOS = _str_from_env("NNPGEN_DEFAULT_QOS", "normal")
+DEFAULT_PARTITION = _str_from_env("NNPGEN_DEFAULT_PARTITION", "")
+DEFAULT_QOS = _str_from_env("NNPGEN_DEFAULT_QOS", "")
 DEFAULT_GPUS_PER_NODE = _str_from_env("NNPGEN_DEFAULT_GPUS_PER_NODE", "1")
 DEFAULT_NODES = int(_str_from_env("NNPGEN_DEFAULT_NODES", "1"))
-DEFAULT_NTASKS = int(_str_from_env("NNPGEN_DEFAULT_NTASKS", "4"))
+DEFAULT_NTASKS = int(_str_from_env("NNPGEN_DEFAULT_NTASKS", "1"))
 DEFAULT_CPUS_PER_TASK = int(_str_from_env("NNPGEN_DEFAULT_CPUS_PER_TASK", "1"))
-DEFAULT_WALLTIME = _str_from_env("NNPGEN_DEFAULT_WALLTIME", "24:00:00")
+DEFAULT_WALLTIME = _str_from_env("NNPGEN_DEFAULT_WALLTIME", "")
 DEFAULT_OMP_NUM_THREADS = int(_str_from_env("NNPGEN_DEFAULT_OMP_NUM_THREADS", "1"))
 
 DEFAULT_POST_NODES = int(_str_from_env("NNPGEN_DEFAULT_POST_NODES", "1"))
 DEFAULT_POST_NTASKS = int(_str_from_env("NNPGEN_DEFAULT_POST_NTASKS", "1"))
 DEFAULT_POST_CPUS_PER_TASK = int(_str_from_env("NNPGEN_DEFAULT_POST_CPUS_PER_TASK", "1"))
-DEFAULT_POST_WALLTIME = _str_from_env("NNPGEN_DEFAULT_POST_WALLTIME", "02:00:00")
+DEFAULT_POST_WALLTIME = _str_from_env("NNPGEN_DEFAULT_POST_WALLTIME", "")
 DEFAULT_POST_OMP_NUM_THREADS = int(_str_from_env("NNPGEN_DEFAULT_POST_OMP_NUM_THREADS", "1"))
 
-ELEMENT_ORDER = _str_from_env("NNPGEN_ELEMENT_ORDER", "H,O,N,Na,Cl,Ti,C,Si").split(",")
+# Optional preference for POSCAR and DP output. Other elements sort alphabetically.
+ELEMENT_ORDER = list(dict.fromkeys(
+    symbol.strip() for symbol in _str_from_env("NNPGEN_ELEMENT_ORDER", "").split(",") if symbol.strip()
+))
+if any(not re.fullmatch(r"[A-Z][a-z]?", symbol) for symbol in ELEMENT_ORDER):
+    raise ValueError("NNPGEN_ELEMENT_ORDER must contain comma-separated element symbols")
 
 VASP15_ROOT = _CONFIG.vasp_root
 VASP15_SMOKE_ROOT = _CONFIG.vasp_smoke_root

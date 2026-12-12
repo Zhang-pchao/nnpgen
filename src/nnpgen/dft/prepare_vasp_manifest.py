@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -8,9 +9,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List
 
+from .pbs_template import check_task_name, positive_count, vasp_module_setup
 from ..config import (
     DEFAULT_REMOTE_HOST,
-    ELEMENT_ORDER,
     PROJECT_ROOT,
     VASP15_INCAR_TEMPLATE,
     VASP15_POTCAR_ORG_DIR,
@@ -24,7 +25,6 @@ from ..utils import abs_path, read_json, write_json
 ALLOWED_15_ROOT = VASP15_ROOT
 ALLOWED_15_SMOKE_ROOT = VASP15_SMOKE_ROOT
 ALLOWED_15_RUN_ROOT = VASP15_RUN_ROOT
-SUPPORTED_ELEMENTS = set(ELEMENT_ORDER)
 
 
 def _now() -> str:
@@ -87,7 +87,7 @@ def _parse_poscar_elements_remote(host: str, poscar_path_remote: str) -> List[st
         raise ValueError('Failed to parse POSCAR elements on the configured target: {0}'.format(poscar_path_remote))
 
     for elem in elems:
-        if elem not in SUPPORTED_ELEMENTS:
+        if not re.fullmatch(r'[A-Z][a-z]?', elem):
             raise ValueError('Unsupported element in POSCAR: {0}'.format(elem))
     return elems
 
@@ -155,8 +155,8 @@ def _build_run_pbs_text(task_name: str, task_dir_15: str, queue: str, nodes_expr
         '#PBS -N {task_name}\n'
         '#PBS -l nodes={nodes_expr}\n'
         '#PBS -l walltime={walltime}\n\n'
-        'module load vasp/vasp.5.4.4.pl2\n\n'
-        'cd {task_dir}\n'
+        '{module_setup}'
+        'cd -- {task_dir} || exit 1\n'
         'ulimit -s unlimited\n'
         'export OMP_NUM_THREADS=1\n\n'
         'mpirun -np {np} vasp_std\n'
@@ -165,7 +165,8 @@ def _build_run_pbs_text(task_name: str, task_dir_15: str, queue: str, nodes_expr
         task_name=task_name,
         nodes_expr=nodes_expr,
         walltime=walltime,
-        task_dir=task_dir_15,
+        module_setup=vasp_module_setup(),
+        task_dir=shlex.quote(task_dir_15),
         np=mpirun_np,
     )
 
@@ -173,13 +174,13 @@ def _build_run_pbs_text(task_name: str, task_dir_15: str, queue: str, nodes_expr
 def add_prepare_vasp_from_manifest_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--manifest', required=True, help='Path to workflow manifest JSON')
     parser.add_argument('--job-name', default='', help='Override job name; default from manifest')
-    parser.add_argument('--target-root-15', default=str(ALLOWED_15_RUN_ROOT), help='Must stay under the configured VASP run or smoke root')
-    parser.add_argument('--ncore', type=int, default=24)
+    parser.add_argument('--target-root', '--target-root-15', dest='target_root_15', default=str(ALLOWED_15_RUN_ROOT), help='Must stay under the configured VASP run or smoke root')
+    parser.add_argument('--ncore', type=positive_count, required=True)
     parser.add_argument('--queue', required=True)
     parser.add_argument('--nodes-expr', required=True)
     parser.add_argument('--walltime', required=True)
-    parser.add_argument('--mpirun-np', type=int, default=24)
-    parser.add_argument('--host-15', default=DEFAULT_REMOTE_HOST)
+    parser.add_argument('--mpirun-np', type=positive_count, required=True)
+    parser.add_argument('--remote-host', '--host-15', dest='host_15', default=DEFAULT_REMOTE_HOST)
 
 
 def run_prepare_vasp_from_manifest(args: argparse.Namespace) -> Path:
@@ -191,8 +192,7 @@ def run_prepare_vasp_from_manifest(args: argparse.Namespace) -> Path:
         raise ValueError('Invalid manifest: missing tasks list')
 
     job_name = args.job_name.strip() if args.job_name else str(data.get('job_name', '')).strip()
-    if not job_name:
-        raise ValueError('job_name is empty')
+    check_task_name(job_name)
 
     target_root_15 = Path(args.target_root_15)
     _assert_target_root_15(target_root_15)
@@ -211,14 +211,13 @@ def run_prepare_vasp_from_manifest(args: argparse.Namespace) -> Path:
         source_xyz_path = str(task.get('source_xyz_path', '')).strip()
         source_frame_index = task.get('source_frame_index_0based', None)
 
-        if not task_name:
-            raise ValueError('Manifest task missing task_name')
+        check_task_name(task_name)
         if not poscar_path_11:
             raise ValueError('Manifest task missing poscar_path_11: {0}'.format(task_name))
 
         poscar_local = Path(poscar_path_11).resolve()
         if not poscar_local.exists():
-            raise FileNotFoundError('Missing POSCAR on 11: {0}'.format(poscar_local))
+            raise FileNotFoundError('Missing local POSCAR: {0}'.format(poscar_local))
 
         task_dir_15 = '{0}/{1}'.format(job_root_15, task_name)
         _ssh(args.host_15, 'mkdir -p {0}'.format(shlex.quote(task_dir_15)))

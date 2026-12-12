@@ -80,6 +80,10 @@ def _submit_one_frame(info_path: Path, info: Dict, dry_run: bool) -> Tuple[str, 
 
     post_job_id = ""
     if lightweight:
+        # A failed dependency submission must not hide the already scheduled MD job.
+        info["post_job_id"] = None
+        info["post_status"] = "not_submitted"
+        _write_submission_update(info_path, info, md_job_id, "")
         post_result = subprocess.run(
             ["sbatch", f"--dependency=afterok:{md_job_id}", str(post_sbatch)],
             cwd=str(frame_dir),
@@ -104,7 +108,7 @@ def _write_submission_update(info_path: Path, info: Dict, md_job_id: str, post_j
 
 
 def add_stage1_control_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--run-root", required=True, help="11-side run root for Stage-1")
+    parser.add_argument("--run-root", required=True, help="Local run root for Stage-1")
     parser.add_argument("--max-active-md", type=int, default=1, help="Bounded active MD frames (serial=1)")
     parser.add_argument("--max-new-submissions", type=int, default=1, help="Upper bound of new submissions per cycle")
     parser.add_argument("--retry-failed", action="store_true", help="Allow failed frames to be resubmitted")
@@ -128,7 +132,7 @@ def run_stage1_submit_controlled(args: argparse.Namespace) -> Dict[str, int]:
     cycle = 0
     while True:
         cycle += 1
-        counts = _refresh_run_status(run_root)
+        counts = _stage1_counts(run_root) if args.dry_run else _refresh_run_status(run_root)
         print(
             f"stage1_cycle={cycle} run_root={run_root} total={counts['total']} "
             f"planned={counts['planned']} submitted={counts['submitted']} "
@@ -158,16 +162,17 @@ def run_stage1_submit_controlled(args: argparse.Namespace) -> Dict[str, int]:
                     continue
 
                 md_job_id, post_job_id = _submit_one_frame(info_path, info, dry_run=args.dry_run)
-                _write_submission_update(info_path, info, md_job_id, post_job_id)
+                if not args.dry_run:
+                    _write_submission_update(info_path, info, md_job_id, post_job_id)
                 submitted_now += 1
                 print(
-                    f"submitted_frame={info_path.parent.name} system={info.get('system_name','')} "
+                    f"{'planned' if args.dry_run else 'submitted'}_frame={info_path.parent.name} system={info.get('system_name','')} "
                     f"md_job_id={md_job_id} post_job_id={post_job_id or '-'}"
                 )
                 if submitted_now >= to_submit:
                     break
 
-        if not args.continuous:
+        if args.dry_run or not args.continuous:
             return _stage1_counts(run_root)
 
         latest = _stage1_counts(run_root)
@@ -181,7 +186,7 @@ def run_stage1_submit_controlled(args: argparse.Namespace) -> Dict[str, int]:
 
 
 def add_stage1_progress_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--run-root", required=True, help="11-side run root for Stage-1")
+    parser.add_argument("--run-root", required=True, help="Local run root for Stage-1")
     parser.add_argument("--refresh", action="store_true", help="Refresh status via Slurm query before counting")
 
 

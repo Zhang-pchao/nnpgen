@@ -1,6 +1,8 @@
 import argparse
 import re
-import shutil
+import shlex
+import sys
+import tempfile
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -62,7 +64,25 @@ def _assert_under_project(path: Path) -> None:
 
 
 def _render_sbatch(template_text: str, context: dict) -> str:
-    return template_text.format(**context)
+    # Preserve raw keys for user templates. Stock scripts use shell-quoted values.
+    values = dict(context)
+    values.update({key + "_shell": shlex.quote(str(value)) for key, value in context.items()})
+    optional = {
+        "#SBATCH --partition={partition}": "partition",
+        "#SBATCH --qos={qos}": "qos",
+        "#SBATCH -t {walltime}": "walltime",
+        "#SBATCH --gpus-per-node={gpus_per_node}": "gpus_per_node",
+    }
+    for key in [*optional.values(), "job_name"]:
+        if any(ch.isspace() for ch in str(context.get(key, ""))):
+            raise ValueError(f"Invalid Slurm directive value for {key}")
+    lines = []
+    for line in template_text.splitlines(keepends=True):
+        key = optional.get(line.strip())
+        if key and (not context.get(key) or (key == "gpus_per_node" and context.get("device") == "cpu")):
+            continue
+        lines.append(line)
+    return "".join(lines).format(**values)
 
 
 def _parse_job_id(sbatch_stdout: str) -> str:
@@ -143,8 +163,8 @@ def _resolve_input_paths(args: argparse.Namespace) -> Tuple[List[Path], int]:
     combined = []
     seen = set()
     for p in manual + discovered:
-        if not p.exists() or not p.is_file():
-            continue
+        if not p.is_file():
+            raise FileNotFoundError(f"Input XYZ file not found: {p}")
         key = str(p)
         if key not in seen:
             seen.add(key)
@@ -187,7 +207,7 @@ def add_prepare_submit_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--frame-stride", type=int, default=DEFAULT_FRAME_STRIDE)
     parser.add_argument("--frame-start", type=int, default=DEFAULT_FRAME_START)
     parser.add_argument("--frame-max", type=int, default=DEFAULT_FRAME_MAX)
-    parser.add_argument("--force", action="store_true", help="Overwrite existing run/<job_name>")
+    parser.add_argument("--force", action="store_true", help="Back up an existing run before preparing a replacement")
 
     parser.add_argument("--steps", type=int, default=DEFAULT_STEPS)
     parser.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE_K)
@@ -199,7 +219,7 @@ def add_prepare_submit_arguments(parser: argparse.ArgumentParser) -> None:
 
     parser.add_argument("--template", default=str(DEFAULT_TEMPLATE), help="Absolute MD sbatch template path")
     parser.add_argument("--post-template", default=str(DEFAULT_POST_TEMPLATE), help="Absolute post sbatch template")
-    parser.add_argument("--conda-env", default=str(DEFAULT_CONDA_ENV), help="Absolute conda env path")
+    parser.add_argument("--conda-env", default=str(DEFAULT_CONDA_ENV), help="Optional Conda environment name or path")
     parser.add_argument("--python-exe", default="python", help="Python executable used inside sbatch")
 
     parser.add_argument("--nodes", type=int, default=DEFAULT_NODES)
@@ -214,7 +234,8 @@ def add_prepare_submit_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--lightweight-poscar-only", action="store_true")
     parser.add_argument("--poscar-pool-root", default=str(DEFAULT_POSCAR_POOL_ROOT))
     parser.add_argument("--cleanup-frame-dir", choices=["true", "false"], default="false")
-    parser.add_argument("--delete-initial", choices=["true", "false"], default="true")
+    parser.add_argument("--delete-initial", choices=["true", "false"], default="false")
+    parser.add_argument("--delete-trajectory", choices=["true", "false"], default="false")
     parser.add_argument("--delete-slurm-logs", choices=["true", "false"], default="false")
 
     parser.add_argument("--dry-run", action="store_true", help="Prepare only; do not call sbatch")
@@ -224,10 +245,16 @@ def _prepare_run_root(job_name: str, force: bool) -> Path:
     run_root = RUN_ROOT / job_name
     _assert_under_project(run_root)
 
+    if run_root.is_symlink() or run_root.resolve() == PROJECT_ROOT.resolve():
+        raise ValueError(f"Unsafe run root: {run_root}")
     if run_root.exists():
         if not force:
             raise FileExistsError(f"Run root already exists: {run_root}. Use --force to overwrite")
-        shutil.rmtree(str(run_root))
+        if not run_root.is_dir():
+            raise ValueError(f"Run root is not a directory: {run_root}")
+        backup = Path(tempfile.mkdtemp(prefix=f"{job_name}.backup.", dir=run_root.parent)) / job_name
+        run_root.rename(backup)
+        print(f"Previous run archived at {backup}")
 
     ensure_dir(run_root)
     return run_root
@@ -237,10 +264,12 @@ def prepare_runs(args: argparse.Namespace) -> Tuple[Path, List[Dict], List[Dict]
     from ..io_xyz import read_frames, write_frame_xyz
 
     job_name = _validate_job_name(args.job_name)
-    run_root = _prepare_run_root(job_name, force=args.force)
+    run_root = (RUN_ROOT / job_name).resolve()
+    _assert_under_project(run_root)
 
     cleanup_frame_dir = str_to_bool(args.cleanup_frame_dir)
     delete_initial = str_to_bool(args.delete_initial)
+    delete_trajectory = str_to_bool(args.delete_trajectory)
     delete_slurm_logs = str_to_bool(args.delete_slurm_logs)
 
     if cleanup_frame_dir and not args.lightweight_poscar_only:
@@ -251,15 +280,35 @@ def prepare_runs(args: argparse.Namespace) -> Tuple[Path, List[Dict], List[Dict]
     template_path = abs_path(args.template)
     post_template_path = abs_path(args.post_template)
     model_path = abs_path(args.model_path)
-    conda_env = abs_path(args.conda_env)
+    conda_env = str(abs_path(args.conda_env)) if "/" in args.conda_env else args.conda_env
     project_root = PROJECT_ROOT.resolve()
     template_text = read_text(template_path)
     post_template_text = read_text(post_template_path)
 
+    for source in [*input_paths, template_path, post_template_path, model_path]:
+        if run_root == source or run_root in source.parents:
+            raise ValueError(f"Run would overwrite its own input: {source}")
+
     poscar_pool_job_dir = None
     if args.lightweight_poscar_only:
-        poscar_pool_job_dir = ensure_dir(abs_path(args.poscar_pool_root) / job_name)
+        poscar_pool_job_dir = abs_path(args.poscar_pool_root) / job_name
         _assert_under_project(poscar_pool_job_dir)
+        if (run_root == poscar_pool_job_dir or run_root in poscar_pool_job_dir.parents
+                or poscar_pool_job_dir in run_root.parents):
+            raise ValueError("Use a separate POSCAR pool outside the run directory")
+        # --force archives the run only. The pool may still feed downstream jobs.
+        if poscar_pool_job_dir.is_symlink() or (
+            poscar_pool_job_dir.exists()
+            and (not poscar_pool_job_dir.is_dir() or any(poscar_pool_job_dir.iterdir()))
+        ):
+            raise FileExistsError(
+                f"POSCAR pool must be new or empty: {poscar_pool_job_dir}. "
+                "Choose another --poscar-pool-root or archive the existing pool."
+            )
+
+    if args.force and args.dry_run and run_root.exists():
+        raise ValueError("A dry run cannot replace an existing run")
+    run_root = _prepare_run_root(job_name, force=args.force).resolve()
 
     prepared: List[Dict] = []
     system_summaries: List[Dict] = []
@@ -351,6 +400,7 @@ def prepare_runs(args: argparse.Namespace) -> Tuple[Path, List[Dict], List[Dict]
                 "lightweight_poscar_only": "true" if args.lightweight_poscar_only else "false",
                 "cleanup_frame_dir": "true" if cleanup_frame_dir else "false",
                 "delete_initial": "true" if delete_initial else "false",
+                "delete_trajectory": "true" if delete_trajectory else "false",
                 "delete_slurm_logs": "true" if delete_slurm_logs else "false",
             }
             write_text(post_sbatch_path, _render_sbatch(post_template_text, post_context))
@@ -383,6 +433,7 @@ def prepare_runs(args: argparse.Namespace) -> Tuple[Path, List[Dict], List[Dict]
                 "cleanup_options": {
                     "cleanup_frame_dir": cleanup_frame_dir,
                     "delete_initial": delete_initial,
+                    "delete_trajectory": delete_trajectory,
                     "delete_slurm_logs": delete_slurm_logs,
                 },
                 "paths": {
@@ -574,7 +625,14 @@ def _cancel_job(job_id: str) -> bool:
 
 
 def add_status_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--cancel-stuck-posts", action="store_true", help="Cancel post jobs blocked by failed MD")
     parser.add_argument("--run-root", required=True, help="Absolute run root path")
+
+
+def _has_pooled_poscar(info: Dict) -> bool:
+    path = Path(info.get("paths", {}).get("pooled_poscar") or "")
+    return (info.get("pooled_written") is True and not path.is_symlink()
+            and path.is_file() and path.stat().st_size > 0)
 
 
 def run_status(args: argparse.Namespace) -> Dict[str, int]:
@@ -608,8 +666,8 @@ def run_status(args: argparse.Namespace) -> Dict[str, int]:
             post_state, post_reason = _query_job_status_with_reason(str(post_job_id))
 
             if md_state == "failed":
-                if post_state in {"submitted", "running"} or post_reason.upper() == "DEPENDENCYNEVERSATISFIED":
-                    if _cancel_job(str(post_job_id)):
+                if post_reason.upper() == "DEPENDENCYNEVERSATISFIED":
+                    if getattr(args, "cancel_stuck_posts", False) and _cancel_job(str(post_job_id)):
                         cancelled_stuck_posts += 1
                         info["post_status"] = "cancelled_md_failed"
                     else:
@@ -624,15 +682,11 @@ def run_status(args: argparse.Namespace) -> Dict[str, int]:
 
             elif post_state == "finished":
                 info["post_status"] = "finished"
-                pooled = paths.get("pooled_poscar", "")
-                if pooled and Path(pooled).exists():
-                    status = "finished"
-                else:
-                    status = "failed"
+                status = "finished" if _has_pooled_poscar(info) else "failed"
 
             elif post_state == "failed":
                 if post_reason.upper() == "DEPENDENCYNEVERSATISFIED":
-                    if _cancel_job(str(post_job_id)):
+                    if getattr(args, "cancel_stuck_posts", False) and _cancel_job(str(post_job_id)):
                         cancelled_stuck_posts += 1
                         info["post_status"] = "cancelled_dependency_never_satisfied"
                     else:
@@ -648,13 +702,14 @@ def run_status(args: argparse.Namespace) -> Dict[str, int]:
         elif job_id:
             if md_state == "finished":
                 pooled = paths.get("pooled_poscar", "")
-                if pooled:
-                    status = "finished" if Path(pooled).exists() else "failed"
+                if pooled or info.get("lightweight_poscar_only"):
+                    posted = info.get("post_status") == "finished" and _has_pooled_poscar(info)
+                    status = "finished" if posted else "failed"
                 else:
                     traj = Path(paths.get("traj_xyz", ""))
                     final_xyz = Path(paths.get("final_xyz", ""))
                     poscar = Path(paths.get("final_poscar", ""))
-                    status = "finished" if (traj.exists() and final_xyz.exists() and poscar.exists()) else "failed"
+                    status = "finished" if (traj.is_file() and final_xyz.is_file() and poscar.is_file()) else "failed"
             elif md_state == "failed":
                 status = "failed"
             else:
@@ -679,7 +734,7 @@ def run_status(args: argparse.Namespace) -> Dict[str, int]:
 def add_submit_post_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--run-root", required=True, help="Absolute run root path")
     parser.add_argument("--template", default=str(DEFAULT_POST_TEMPLATE), help="Absolute post sbatch template")
-    parser.add_argument("--conda-env", default=str(DEFAULT_CONDA_ENV), help="Absolute conda env path")
+    parser.add_argument("--conda-env", default=str(DEFAULT_CONDA_ENV), help="Optional Conda environment name or path")
     parser.add_argument("--python-exe", default="python", help="Python executable in sbatch")
 
     parser.add_argument("--nodes", type=int, default=DEFAULT_POST_NODES)
@@ -701,29 +756,35 @@ def run_submit_post(args: argparse.Namespace) -> List[str]:
 
     template_text = read_text(abs_path(args.template))
     project_root = PROJECT_ROOT.resolve()
-    conda_env = abs_path(args.conda_env)
-    poscar_pool_job_dir = ensure_dir(abs_path(args.poscar_pool_root) / run_root.name)
+    conda_env = str(abs_path(args.conda_env)) if "/" in args.conda_env else args.conda_env
+    poscar_pool_job_dir = abs_path(args.poscar_pool_root) / run_root.name
     _assert_under_project(poscar_pool_job_dir)
 
     info_paths = _collect_frame_info_paths(run_root)
     submitted: List[str] = []
+    planned = []
 
+    # Check every destination before submitting any post job.
     for i, info_path in enumerate(info_paths, start=1):
         info = read_json(info_path)
         frame_dir = info_path.parent
         final_xyz = frame_dir / "final.xyz"
         post_sbatch = frame_dir / "post.sbatch"
 
-        if not final_xyz.exists():
-            info["post_status"] = "skipped_no_final"
-            info["updated_at"] = _now()
-            write_json(info_path, info)
+        if not final_xyz.is_file():
             continue
+        if info.get("post_job_id") and info.get("post_status") in {"submitted", "running"}:
+            raise ValueError(f"Post job already active for {frame_dir}. Refresh status first.")
 
         system_name = info.get("system_name", "system_unknown")
         frame_name = frame_dir.name
-        pooled_system_dir = ensure_dir(poscar_pool_job_dir / system_name)
+        if Path(system_name).name != system_name or system_name in {"", ".", ".."}:
+            raise ValueError(f"Invalid system name: {system_name!r}")
+        pooled_system_dir = poscar_pool_job_dir / system_name
+        _assert_under_project(pooled_system_dir)
         pooled_poscar_path = pooled_system_dir / f"POSCAR_{system_name}_{frame_name}.vasp"
+        if pooled_poscar_path.exists() or pooled_poscar_path.is_symlink():
+            raise FileExistsError(f"Refusing existing pooled POSCAR: {pooled_poscar_path}")
 
         context = {
             "job_name": f"{args.job_name_prefix}_{i:06d}",
@@ -744,17 +805,19 @@ def run_submit_post(args: argparse.Namespace) -> List[str]:
             "lightweight_poscar_only": "false",
             "cleanup_frame_dir": "false",
             "delete_initial": "false",
+            "delete_trajectory": "false",
             "delete_slurm_logs": "false",
         }
-        write_text(post_sbatch, _render_sbatch(template_text, context))
-        post_sbatch.chmod(0o755)
+        planned.append((info_path, post_sbatch, _render_sbatch(template_text, context)))
 
+    for info_path, post_sbatch, script in planned:
+        frame_dir = info_path.parent
         if args.dry_run:
-            info["post_status"] = "prepared"
-            info["updated_at"] = _now()
-            write_json(info_path, info)
-            print(f"Prepared post.sbatch for {frame_dir}")
+            print(f"Would submit post.sbatch for {frame_dir}")
             continue
+
+        write_text(post_sbatch, script)
+        post_sbatch.chmod(0o755)
 
         result = subprocess.run(
             ["sbatch", str(post_sbatch)],
@@ -765,10 +828,7 @@ def run_submit_post(args: argparse.Namespace) -> List[str]:
             universal_newlines=True,
         )
         job_id = _parse_job_id(result.stdout)
-        info["post_job_id"] = job_id
-        info["post_status"] = "submitted"
-        info["updated_at"] = _now()
-        write_json(info_path, info)
+        _update_frame_info(info_path, {"post_job_id": job_id, "post_status": "submitted"})
         submitted.append(job_id)
         print(f"Submitted post job for {frame_dir.name}: job_id={job_id}")
 
@@ -784,6 +844,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    if command in {"prepare", "submit", "status", "submit-post"}:
+        parser = argparse.ArgumentParser(prog=f"nnpgen md {command}")
+        if command == "status":
+            add_status_arguments(parser)
+            run_status(parser.parse_args(sys.argv[2:]))
+        elif command == "submit-post":
+            add_submit_post_arguments(parser)
+            run_submit_post(parser.parse_args(sys.argv[2:]))
+        else:
+            add_prepare_submit_arguments(parser)
+            run_prepare_or_submit(parser.parse_args(sys.argv[2:]), do_submit=command == "submit")
+        return
+
+    # Compatibility with python -m nnpgen.md.submit [--submit] ...
     parser = build_parser()
     args = parser.parse_args()
     run_prepare_or_submit(args, do_submit=args.submit)

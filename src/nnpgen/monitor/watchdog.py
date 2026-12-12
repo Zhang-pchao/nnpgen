@@ -4,6 +4,7 @@ import datetime
 import json
 import os
 import signal
+import shlex
 import subprocess
 import sys
 import time
@@ -29,9 +30,9 @@ def run_shell(cmd):
 
 
 def pid_alive(pid):
-    if not pid:
-        return False
     try:
+        if int(pid) <= 1:
+            return False
         os.kill(int(pid), 0)
         return True
     except Exception:
@@ -234,7 +235,7 @@ def controller_pids(ctrl, processes):
     match = str(ctrl.get('match_substring', '')).strip()
     if match:
         for pid, args in processes:
-            if match in args:
+            if match in args and pid > 1 and pid != os.getpid():
                 pids.add(pid)
     return sorted(pids)
 
@@ -242,13 +243,13 @@ def controller_pids(ctrl, processes):
 def start_controller(ctrl):
     start_cmd = str(ctrl['start_cmd']).strip()
     nohup_log = str(ctrl.get('nohup_log', DEFAULT_LOG)).strip()
-    setup_parts = ["module load conda >/dev/null 2>&1 || true"]
+    setup_parts = ["set -e"]
     if CONDA_SH:
-        setup_parts.append(f"source {CONDA_SH} >/dev/null 2>&1 || true")
+        setup_parts.append(f"source {shlex.quote(CONDA_SH)}")
     if CONDA_ENV:
-        setup_parts.append(f"conda activate {CONDA_ENV} >/dev/null 2>&1")
-    setup_parts.append(f"cd {PROJECT_ROOT}")
-    setup_parts.append(f"nohup {start_cmd} >{nohup_log} 2>&1 & echo $!")
+        setup_parts.append(f"conda activate {shlex.quote(CONDA_ENV)}")
+    setup_parts.append(f"cd {shlex.quote(str(PROJECT_ROOT))}")
+    setup_parts.append(f"nohup {start_cmd} >{shlex.quote(nohup_log)} 2>&1 & echo $!")
     wrapper = "; ".join(setup_parts)
     r = run_shell(wrapper)
     pid = None
@@ -264,6 +265,8 @@ def start_controller(ctrl):
 def stop_controller_pids(pids):
     stopped = []
     for pid in pids:
+        if int(pid) <= 1 or int(pid) == os.getpid():
+            continue
         try:
             os.kill(int(pid), signal.SIGTERM)
             stopped.append(int(pid))
@@ -304,8 +307,8 @@ def _restart_action(ctrl):
 
 def run_check(config, log_path):
     processes = list_processes()
-    auto_restart = bool(config.get('auto_restart', True))
-    stop_when_all_complete = bool(config.get('stop_controllers_when_all_complete', True))
+    auto_restart = bool(config.get('auto_restart', False))
+    stop_when_all_complete = bool(config.get('stop_controllers_when_all_complete', False))
 
     all_complete = True
     active_map = {}
@@ -389,9 +392,14 @@ def load_config(path):
     if not isinstance(cfg, dict):
         raise RuntimeError(f'invalid config: {path}')
     cfg['config_path'] = str(path)
-    cfg.setdefault('auto_restart', True)
+    if not (cfg.get('stage1_controllers') or cfg.get('stage2_controllers')):
+        raise ValueError(f'no controllers configured in {path}')
+    for flag in ('auto_restart', 'stop_controllers_when_all_complete', 'exit_when_all_complete'):
+        if flag in cfg and not isinstance(cfg[flag], bool):
+            raise ValueError(f'{flag} must be a JSON boolean')
+    cfg.setdefault('auto_restart', False)
     cfg.setdefault('interval_minutes', 180)
-    cfg.setdefault('stop_controllers_when_all_complete', True)
+    cfg.setdefault('stop_controllers_when_all_complete', False)
     cfg.setdefault('exit_when_all_complete', True)
     cfg.setdefault('watchdog_pid_file', str(DEFAULT_PID))
     cfg.setdefault('log_path', str(DEFAULT_LOG))
@@ -437,6 +445,8 @@ def main():
     if args.interval_minutes is not None:
         cfg['interval_minutes'] = int(args.interval_minutes)
 
+    if type(cfg["interval_minutes"]) is not int or cfg["interval_minutes"] <= 0:
+        raise ValueError("interval-minutes must be a positive integer")
     log_path = str(cfg['log_path'])
     pid_file = str(cfg['watchdog_pid_file'])
 

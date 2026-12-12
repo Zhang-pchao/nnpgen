@@ -59,3 +59,18 @@ def str_to_bool(value: str) -> bool:
     if v == "false":
         return False
     raise ValueError(f"Invalid boolean string: {value}")
+
+
+def write_new_json(path: Path, data: Dict[str, Any]) -> None:
+    """Publish a new, complete JSON report without replacing any file or symlink."""
+    import tempfile
+
+    ensure_dir(path.parent)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as tmp:
+        try:
+            json.dump(data, tmp, indent=2, sort_keys=True, allow_nan=False)
+            tmp.write("\n")
+            tmp.close()
+            os.link(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)

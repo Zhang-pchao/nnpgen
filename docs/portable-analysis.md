@@ -21,7 +21,9 @@ Paths below are relative to the manifest, not the shell working directory.
 
 `loop_index` is zero-based and explicit: a warmup followed by timing usually
 uses index 1. Failed logs, zero-step loops, duplicate arms, reused log paths,
-and incomplete or mismatched pairs are rejected. The report records log and
+and incomplete or mismatched pairs are rejected. All pairs in a report must
+agree on step, atom and process counts. Use separate manifests for different
+workloads. The parser accepts MPI timing tables with or without a CPU column. The report records log and
 manifest SHA-256 values, ms/step, ns/day, mean MPI timing sections, median and
 range, paired ratios, and the ratio of medians. It does not validate a protocol
 merely because the manifest declares it. Model parity, GPU/CV backends, initial
@@ -149,5 +151,7 @@ are refused to avoid mixing an earlier convergence marker with later labels.
 Other ABACUS output variants require a separately validated parser adapter.
 
 `compare-labels` currently accepts one selected NPY set per dataset and rejects
-multiple sets explicitly. The caller must establish frame correspondence and
-matching geometry; element-order and shape checks alone cannot prove it.
+multiple sets explicitly. The comparison is index-wise. Shared coordinates and cells must
+match within `--geometry-atol` (default 1e-6 Å). No periodic wrapping, alignment
+or permutation is applied. Use `--require-geometry` to reject missing geometry.
+Check `alignment.unverified` and independently verify units and frame identities.

@@ -1,40 +1,70 @@
 # nnpgen
 
-Current release: **0.3.0**. See [changes](CHANGELOG.md), [portable analysis and migration](docs/portable-analysis.md), and [development policy](CONTRIBUTING.md).
+Prepare structures, check labels, build training data and audit model evaluations
+for neural network potentials. The core CLI works without a GPU, scheduler or
+model checkpoint. Install numerical backends only for the tasks you use.
 
-`nnpgen` is a portable Python toolkit for neural-network-potential workflows.
-It organizes structure preparation, ASE/MACE sampling, VASP task generation,
-dataset conversion, training helpers, and monitoring into reusable command
-groups.
+**[Release 0.4.0](https://github.com/Zhang-pchao/nnpgen/releases/tag/v0.4.0)**
+· [Upgrade guide](docs/upgrade-0.4.md) · [Analysis and force matching](docs/portable-analysis.md)
+· [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
-The repository is source-only: checkpoints, generated datasets, private
-manifests, credentials, server aliases, IP addresses, and site-specific
-absolute paths are not part of the project.
+## Try a complete data workflow
 
-## Installation
-
-Use Python 3.9 or newer in a virtual environment or conda environment:
+Use a fresh Python 3.9+ environment. The commands below use a POSIX shell and
+install the tagged release directly from GitHub. No source checkout is required.
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate       # Windows: .venv\Scripts\activate
+source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -e .
+python -m pip install 'nnpgen[lmdb] @ https://github.com/Zhang-pchao/nnpgen/releases/download/v0.4.0/nnpgen-0.4.0-py3-none-any.whl'
+nnpgen --version
+nnpgen doctor --require lmdb
+nnpgen demo --output example
 ```
 
-Install only the optional capabilities you need:
+The demo checks two synthetic systems with different local type orders and atom
+counts. It creates NPY inputs, a relocatable TSV, an LMDB database and JSON
+reports. Expect `PASS`, 4 frames checked, 4 compared and zero maximum differences.
+Omit `--output` for a repeatable temporary check. A saved demo needs a new directory.
+No external calculation runs. A successful comparison establishes data integrity
+for this example only.
+
+Inspect the demo yourself, then substitute your own dataset root. These two
+commands only print their findings.
 
 ```bash
-python -m pip install -e ".[dev]"       # tests and local development
-python -m pip install -e ".[md,geo]"     # ASE/MACE and geometry builders
-python -m pip install -e ".[dataset]"    # NumPy-backed dataset utilities
-python -m pip install -e ".[lmdb]"       # DPA4C-compatible LMDB conversion and QA
-python -m pip install -e ".[deepmd]"     # DeePMD evaluation in a compatible runtime
-python -m pip install -e ".[plot]"       # benchmark plots
+nnpgen dataset inspect --root example/source
+nnpgen dataset split-train-test --source-root example/source --test-ratio 0.5 --dry-run
 ```
 
-The `deepmd` extra installs DeepMD-kit, which is intentionally not a base
-dependency because it is environment- and accelerator-specific.
+## Choose an installation
+
+From a checkout run `python -m pip install .` for the base CLI. To install a
+capability, use `python -m pip install '.[lmdb]'` or combine extras such as
+`'.[analysis,plot]'`. With the release URL above, change the extra inside
+`nnpgen[...]`. For offline installation download the matching wheel, its
+dependencies and `SHA256SUMS` on a compatible system first.
+
+| Task | Extra | First command |
+| --- | --- | --- |
+| Check settings or summarize existing LAMMPS logs | base | `nnpgen train paired-benchmark --help` |
+| Inspect, convert or split DP NPY data | `dataset` | `nnpgen dataset inspect --help` |
+| Convert, validate or compare LMDB | `lmdb` | `nnpgen demo` |
+| Extract water geometry features | `analysis` | `nnpgen analysis water-extract --help` |
+| Generate parity plots | `plot` | `nnpgen train benchmark-plot --help` |
+| Build specialized SiO₂ geometries | `geo` | `nnpgen geo --help` |
+| Sample with MACE | `md` | `nnpgen md prepare --help` |
+| Evaluate a compatible potential | `deepmd` | `nnpgen train benchmark-predict --help` |
+| Develop and test | `dev` | `python -m pytest -q` |
+
+`nnpgen doctor --json` checks the interpreter, package versions, module discovery
+and command availability on PATH. Optional modules may be absent. Use repeated
+`--require` flags to make selected capabilities mandatory. Use `python -m nnpgen`
+if the console command is missing from PATH. Run `nnpgen --debug ...` to see
+full tracebacks. Backend compatibility, accelerator support, job submission and
+model accuracy need separate tests. Site tools such as VASP, Packmol, SSH, rsync
+and schedulers must be provided by your environment.
 
 ## Command groups
 
@@ -164,7 +194,7 @@ nnpgen train predict-poscar \
 
 Convert only explicitly converged ABACUS single-point outputs. The converter
 accepts one complete single-point result, converts its declared length unit, and records
-every selected or skipped log; and restores source atom order when an
+every selected or skipped log, and restores source atom order when an
 `atom-order.tsv` mapping is present next to a case directory.
 
 ```bash
@@ -188,6 +218,7 @@ nnpgen dataset compare-labels \
   --reference-name 'CP2K M06-2X' \
   --prediction-name 'ABACUS DeepKS' \
   --output-dir reports/deepks-vs-m062x \
+  --require-geometry \
   --plot
 ```
 
@@ -211,8 +242,7 @@ nnpgen dataset build-manifest \
 nnpgen dataset convert-npy-to-lmdb \
   --manifest manifests/training.tsv \
   --output datasets/lmdb/training.lmdb \
-  --report reports/training-lmdb.json \
-  --type-map H,O,N,Na,Cl,Ti,C,Si
+  --report reports/training-lmdb.json
 
 nnpgen dataset validate-lmdb \
   --input datasets/lmdb/training.lmdb \
@@ -320,7 +350,7 @@ generic documentation examples.
 ## Extension rules
 
 New functionality should live under a domain package (`geo`, `md`, `dft`,
-`dataset`, `train`, or `monitor`) with a small CLI adapter, explicit paths and
+`dataset`, `analysis`, `train`, or `monitor`) with a small CLI adapter, explicit paths and
 parameters, deterministic summaries, and tests for pure logic. Keep cluster
 integration behind arguments/configuration, use descriptive generic names,
 and do not copy timestamped backups or one-off campaign scripts into `src/`.
