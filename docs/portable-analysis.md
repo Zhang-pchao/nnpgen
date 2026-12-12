@@ -142,8 +142,10 @@ does not qualify any live scheduler submission route.
 
 Preparation commands now require explicit queue, node expression, walltime,
 and relevant core counts instead of fabricating a historical site allocation.
-Missing planning templates leave resource fields unknown. No remote workload
-is launched during conversion, analysis, packaging or regression tests.
+Missing planning templates leave resource fields unknown. The local examples
+and regression tests run offline. The command `dft convert-dataset` writes
+files and runs Python on the remote host over SSH. Its optional
+`--cleanup-large` deletes remote files. Review the targets before enabling it.
 
 ## ABACUS conversion scope
 

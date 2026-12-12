@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import glob
 import json
 import os
 import re
@@ -51,10 +50,15 @@ def _remote_exists(host: str, remote_path: str) -> bool:
 
 
 def _safe_int(v) -> int:
-    try:
-        return int(v)
-    except Exception:
-        return 0
+    # Accept old string counts without truncating fractional input or treating True as one frame.
+    if type(v) is int:
+        return v
+    if isinstance(v, str):
+        try:
+            return int(v)
+        except ValueError:
+            pass
+    return 0
 
 
 def _is_completed_status_counts(counts: Dict[str, int]) -> bool:
@@ -69,10 +73,8 @@ def _is_completed_status_counts(counts: Dict[str, int]) -> bool:
 
 
 def _load_stage2_states(controller_run_root_11: Path) -> List[Dict[str, object]]:
-    pattern = str(controller_run_root_11 / "stage2_*" / "controller" / "controller_state.json")
     rows: List[Dict[str, object]] = []
-    for state_path_str in sorted(glob.glob(pattern)):
-        state_path = Path(state_path_str)
+    for state_path in sorted(controller_run_root_11.glob("stage2_*/controller/controller_state.json")):
         stage2_name = state_path.parent.parent.name
         try:
             data = json.loads(state_path.read_text())
@@ -80,13 +82,16 @@ def _load_stage2_states(controller_run_root_11: Path) -> List[Dict[str, object]]
             continue
 
         counts = data.get("status_counts", {}) or {}
-        remote_root = str(data.get("run_root_remote", "")).strip()
+        remote_root = str(data.get("run_root_remote") or "").strip()
 
         rows.append(
             {
                 "stage2_name": stage2_name,
                 "state_path": str(state_path),
                 "remote_root": remote_root,
+                "backend": str(data.get("backend") or "").strip().lower(),
+                "remote_host": str(data.get("remote_host") or "").strip(),
+                "run_root_28": str(data.get("run_root_28") or "").strip(),
                 "counts": counts,
                 "complete": _is_completed_status_counts(counts),
                 "last_cycle_at": data.get("last_cycle_at", ""),
@@ -96,21 +101,31 @@ def _load_stage2_states(controller_run_root_11: Path) -> List[Dict[str, object]]
 
 
 def add_stage2_completed_to_dpdata_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--remote-host", "--host-15", dest="host_15", default=DEFAULT_REMOTE_HOST)
-    parser.add_argument("--controller-run-root", "--controller-run-root-11", dest="controller_run_root_11", default=DEFAULT_CONTROLLER_RUN_ROOT_11)
-    parser.add_argument("--output-root", "--output-root-15", dest="output_root_15", default=DEFAULT_OUTPUT_ROOT_15)
+    parser.description = (
+        "Convert completed Stage-2 runs on one remote host. "
+        "Use nnpgen dft archive for dual-host runs."
+    )
+    parser.add_argument("--remote-host", "--host-15", dest="host_15", metavar="HOST", default=DEFAULT_REMOTE_HOST,
+                        help="SSH alias matching the controller's recorded remote_host, when present.")
+    parser.add_argument("--controller-run-root", "--controller-run-root-11", dest="controller_run_root_11",
+                        metavar="DIRECTORY", default=DEFAULT_CONTROLLER_RUN_ROOT_11,
+                        help="Local parent to scan for stage2_*/controller/controller_state.json only.")
+    parser.add_argument("--output-root", "--output-root-15", dest="output_root_15",
+                        metavar="DIRECTORY", default=DEFAULT_OUTPUT_ROOT_15)
     parser.add_argument("--remote-env-cmd", default=DEFAULT_REMOTE_ENV_CMD)
     parser.add_argument(
         "--converter-local",
         default=str(Path(__file__).resolve().parents[1] / "dataset" / "vasp_sp2dpdata.py"),
         help="Local converter script to copy to the remote target",
     )
-    parser.add_argument("--max-frames-per-stage2", type=int, default=0, help="0 means all frames")
+    parser.add_argument("--max-frames-per-stage2", type=int, default=0,
+                        help="Cap the expected and converted frames per run (0 means all finished frames).")
     parser.add_argument("--limit-stage2", type=int, default=0, help="0 means no limit")
     parser.add_argument("--include-regex", default="", help="Only include stage2 names matching this regex")
     parser.add_argument("--exclude-regex", default="", help="Exclude stage2 names matching this regex")
     parser.add_argument("--skip-existing", action="store_true", help="Skip if output dir already has set.000/coord.npy")
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Write a local preview without connecting or checking remote outputs.")
     parser.add_argument("--summary-path", default="", help="Optional local JSON summary path")
 
 
@@ -118,8 +133,12 @@ def run_stage2_completed_to_dpdata(args: argparse.Namespace) -> Dict[str, object
     controller_run_root_11 = Path(args.controller_run_root_11)
     converter_local = Path(args.converter_local)
 
+    if args.max_frames_per_stage2 < 0:
+        raise ValueError("--max-frames-per-stage2 must be nonnegative")
+    if args.limit_stage2 < 0:
+        raise ValueError("--limit-stage2 must be nonnegative")
     if not controller_run_root_11.is_dir():
-        raise ValueError("controller-run-root-11 not found: {0}".format(controller_run_root_11))
+        raise ValueError("--controller-run-root not found: {0}".format(controller_run_root_11))
     if not converter_local.is_file():
         raise ValueError("converter-local script not found: {0}".format(converter_local))
 
@@ -145,6 +164,18 @@ def run_stage2_completed_to_dpdata(args: argparse.Namespace) -> Dict[str, object
     if int(args.limit_stage2) > 0:
         selected = selected[: int(args.limit_stage2)]
 
+    # Validate the whole selection before the first upload or local report write.
+    # A PBS state may include unused Slurm host defaults, even for a single target.
+    selected_host = args.host_15
+    for row in selected:
+        host = str(row["remote_host"])
+        if row["backend"] == "slurm_dual" or row["run_root_28"] or "," in host:
+            raise ValueError(f"{row['stage2_name']} has multiple targets. Use nnpgen dft archive.")
+        if host and selected_host and host != selected_host:
+            raise ValueError(f"{row['stage2_name']} records remote_host={host!r}, "
+                             f"but this batch targets {selected_host!r}. Check --remote-host and run filters.")
+        selected_host = selected_host or host
+
     remote_tool_dir = str(Path(args.output_root_15) / "_nnpgen_tools")
     remote_tool_path = remote_tool_dir + "/vasp_sp2dpdata.py"
 
@@ -163,7 +194,10 @@ def run_stage2_completed_to_dpdata(args: argparse.Namespace) -> Dict[str, object
         remote_root = str(row["remote_root"])
         out_dir = str(Path(args.output_root_15) / (name + "_dpdata"))
 
+        finished = _safe_int(row["counts"]["finished"])
+        expected = min(finished, args.max_frames_per_stage2) if args.max_frames_per_stage2 else finished
         record: Dict[str, object] = {
+            "expected_frames": expected,
             "stage2_name": name,
             "remote_root": remote_root,
             "output_dir_15": out_dir,
@@ -212,7 +246,11 @@ def run_stage2_completed_to_dpdata(args: argparse.Namespace) -> Dict[str, object
                     pass
             record["frames"] = _safe_int(js.get("frames_converted", 0))
             record["group_count"] = _safe_int(js.get("group_count", 1))
-            record["status"] = "converted" if record["frames"] > 0 else "failed"
+            if record["frames"] == expected:
+                record["status"] = "converted"
+            else:
+                record["status"] = "failed"
+                record["error"] = f"Expected {expected} frames, converter reported {record['frames']}"
         except subprocess.CalledProcessError as exc:
             record["status"] = "failed"
             record["error"] = exc.stderr[-2000:] if exc.stderr else ""
@@ -247,7 +285,7 @@ def run_stage2_completed_to_dpdata(args: argparse.Namespace) -> Dict[str, object
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Convert completed Stage-2 DFT groups to DP data on the configured target")
+    parser = argparse.ArgumentParser()
     add_stage2_completed_to_dpdata_arguments(parser)
     args = parser.parse_args()
     run_stage2_completed_to_dpdata(args)

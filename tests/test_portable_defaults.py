@@ -97,6 +97,18 @@ def test_postprocess_preserves_inputs_and_requires_external_outputs(tmp_path):
     assert output.is_file() and (tmp_path / "record.json").is_file() and not frame.exists()
 
 
+def test_stage2_uses_configured_run_directory(tmp_path, monkeypatch):
+    base = tmp_path / "templates"
+    run = tmp_path / "production"
+    monkeypatch.setattr(stage2, "ALLOWED_15_ROOT", base)
+    monkeypatch.setattr(stage2, "VASP15_RUN_ROOT", run)
+    for root in (base, run):
+        stage2._assert_under_15(str(root / "campaign"))
+    for invalid in (tmp_path / "production-old", run / ".." / "other"):
+        with pytest.raises(ValueError, match="outside configured"):
+            stage2._assert_under_15(str(invalid))
+
+
 def test_dft_elements_and_resource_settings(tmp_path, monkeypatch):
     poscar = tmp_path / "POSCAR"
     poscar.write_text("sample\n1\n1 0 0\n0 1 0\n0 0 1\nZn Fe\n1 1\nCartesian\n0 0 0\n0.5 0.5 0.5\n")

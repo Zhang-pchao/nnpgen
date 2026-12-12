@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .pbs_template import vasp_module_setup
+from .plan import target_within
 from ..config import (
     DEFAULT_PLAN_ROOT,
     DEFAULT_REMOTE_HOST,
@@ -38,18 +39,10 @@ DEFAULT_TEMPLATE_INCAR_28 = os.environ.get('NNPGEN_SLURM_ALT_INCAR_TEMPLATE', st
 DEFAULT_TEMPLATE_POTCAR_28 = os.environ.get('NNPGEN_SLURM_ALT_POTCAR_SOURCE', str(ALLOWED_27_USERS_ROOT / 'template' / 'POTCAR'))
 DEFAULT_VASP_ENV_SCRIPT_28 = os.environ.get('NNPGEN_SLURM_ALT_VASP_ENV_SCRIPT', '')
 
-DEFAULT_JOB_NAME = os.environ.get('NNPGEN_STAGE2_JOB_NAME', 'stage2_dft')
+_LEGACY_JOB_NAME = 'stage2_dft'
+DEFAULT_JOB_NAME = os.environ.get('NNPGEN_STAGE2_JOB_NAME', _LEGACY_JOB_NAME)
 DEFAULT_STAGE1_MANIFEST = DEFAULT_PLAN_ROOT / 'stage1_manifest.json'
 DEFAULT_STAGE1_RUN_ROOT = RUN_ROOT / 'stage1_md'
-DEFAULT_STAGE2_MANIFEST = DEFAULT_PLAN_ROOT / (DEFAULT_JOB_NAME + '_manifest.json')
-DEFAULT_STAGE2_RECORD = DEFAULT_PLAN_ROOT / (DEFAULT_JOB_NAME + '_record.md')
-DEFAULT_STAGE2_CONTROLLER_DIR = RUN_ROOT / DEFAULT_JOB_NAME / 'controller'
-DEFAULT_STAGE2_CONTROLLER_STATE = DEFAULT_STAGE2_CONTROLLER_DIR / 'controller_state.json'
-DEFAULT_STAGE2_CONTROLLER_LOG = DEFAULT_STAGE2_CONTROLLER_DIR / 'controller.log'
-DEFAULT_STAGE2_PID_FILE = DEFAULT_STAGE2_CONTROLLER_DIR / 'controller.pid'
-DEFAULT_RUN_ROOT_15 = VASP15_RUN_ROOT / DEFAULT_JOB_NAME
-DEFAULT_RUN_ROOT_27 = ALLOWED_27_ROOT / 'run' / DEFAULT_JOB_NAME
-DEFAULT_RUN_ROOT_28 = ALLOWED_27_USERS_ROOT / 'run' / DEFAULT_JOB_NAME
 
 _PBS_POLICY = {}
 DEFAULT_SLURM_PARTITIONS = os.environ.get('NNPGEN_SLURM_PARTITIONS', '')
@@ -162,10 +155,9 @@ def _assert_under_11(path):
 
 
 def _assert_under_15(path_15):
-    p = Path(path_15).resolve()
-    root = ALLOWED_15_ROOT.resolve()
-    if p != root and root not in p.parents:
-        raise ValueError('Path outside allowed 15 root: {0}'.format(p))
+    p = Path(path_15)
+    if not any(target_within(p, root) for root in (ALLOWED_15_ROOT, VASP15_RUN_ROOT)):
+        raise ValueError('Path outside configured VASP directories: {0}'.format(p))
 
 
 def _assert_under_27(path_27):
@@ -1445,17 +1437,47 @@ def _build_ssh_extra_args(args):
     return out
 
 
+def _add_controller_path_arguments(parser):
+    parser.add_argument('--job-name', default=DEFAULT_JOB_NAME,
+                        help='Name for default controller paths. Use letters, digits, underscores, dots or hyphens.')
+    parser.add_argument('--stage2-manifest', help='Override the job-specific Stage-2 manifest.')
+    parser.add_argument('--controller-state', help='Override the job-specific controller state file.')
+    parser.add_argument('--pid-file', help='Override the job-specific controller PID file.')
+
+
+def _resolve_controller_paths(args):
+    """Derive only omitted paths after CLI and environment job names are resolved."""
+    name = getattr(args, 'job_name', DEFAULT_JOB_NAME)
+    if name in {'.', '..'} or not re.fullmatch(r'[\w.-]+', name):
+        raise ValueError('--job-name must be a single filename using letters, digits, underscores, dots or hyphens')
+    directory = RUN_ROOT / name / 'controller'
+    notes = 'scheduler_notes.md' if name == _LEGACY_JOB_NAME else f'{name}_scheduler_notes.md'
+    defaults = {
+        'stage2_manifest': DEFAULT_PLAN_ROOT / f'{name}_manifest.json',
+        'controller_state': directory / 'controller_state.json',
+        'pid_file': directory / 'controller.pid',
+        'controller_log': directory / 'controller.log',
+        'record_path': DEFAULT_PLAN_ROOT / f'{name}_record.md',
+        'scheduler_notes': DEFAULT_PLAN_ROOT / notes,
+        'run_root_15': VASP15_RUN_ROOT / name,
+        'run_root_27': ALLOWED_27_ROOT / 'run' / name,
+        'run_root_28': ALLOWED_27_USERS_ROOT / 'run' / name,
+    }
+    for key, path in defaults.items():
+        if hasattr(args, key) and getattr(args, key) is None:
+            setattr(args, key, str(path))
+
+
 def add_controller_arguments(parser):
-    parser.add_argument('--job-name', default=DEFAULT_JOB_NAME)
+    _add_controller_path_arguments(parser)
     parser.add_argument('--stage1-manifest', default=str(DEFAULT_STAGE1_MANIFEST))
     parser.add_argument('--stage1-run-root', default=str(DEFAULT_STAGE1_RUN_ROOT))
-    parser.add_argument('--stage2-manifest', default=str(DEFAULT_STAGE2_MANIFEST))
-    parser.add_argument('--record-path', default=str(DEFAULT_STAGE2_RECORD))
+    parser.add_argument('--record-path')
     parser.add_argument('--pbs-policy', default='', help='JSON node/queue/core mapping, queue_order, reserve and avoid_nodes for PBS submission.')
     parser.add_argument('--backend', choices=['pbs', 'slurm', 'slurm_dual'], default='pbs')
-    parser.add_argument('--pbs-run-root', '--run-root-15', dest='run_root_15', default=str(DEFAULT_RUN_ROOT_15))
-    parser.add_argument('--slurm-run-root', '--run-root-27', dest='run_root_27', default=str(DEFAULT_RUN_ROOT_27))
-    parser.add_argument('--slurm-alt-run-root', '--run-root-28', dest='run_root_28', default=str(DEFAULT_RUN_ROOT_28))
+    parser.add_argument('--pbs-run-root', '--run-root-15', dest='run_root_15')
+    parser.add_argument('--slurm-run-root', '--run-root-27', dest='run_root_27')
+    parser.add_argument('--slurm-alt-run-root', '--run-root-28', dest='run_root_28')
     parser.add_argument('--pbs-host', '--host-15', dest='host_15', default=DEFAULT_REMOTE_HOST)
     parser.add_argument('--slurm-host', '--host-27', dest='host_27', default=os.environ.get('NNPGEN_SLURM_HOST', DEFAULT_REMOTE_HOST))
     parser.add_argument('--slurm-alt-host', '--host-28', dest='host_28', default=os.environ.get('NNPGEN_SLURM_ALT_HOST', DEFAULT_REMOTE_HOST))
@@ -1479,14 +1501,13 @@ def add_controller_arguments(parser):
     parser.add_argument('--ssh-key', default='')
     parser.add_argument('--ssh-config', default='')
     parser.add_argument('--ssh-option', default='BatchMode=yes,StrictHostKeyChecking=accept-new')
-    parser.add_argument('--controller-state', default=str(DEFAULT_STAGE2_CONTROLLER_STATE))
-    parser.add_argument('--controller-log', default=str(DEFAULT_STAGE2_CONTROLLER_LOG))
-    parser.add_argument('--pid-file', default=str(DEFAULT_STAGE2_PID_FILE))
-    parser.add_argument('--scheduler-notes', default=str(DEFAULT_PLAN_ROOT / 'scheduler_notes.md'))
+    parser.add_argument('--controller-log')
+    parser.add_argument('--scheduler-notes')
 
 
 def run_controller(args):
     global _PBS_POLICY
+    _resolve_controller_paths(args)
     _PBS_POLICY = _load_pbs_policy(args.pbs_policy) if args.pbs_policy else {}
     if not args.no_submit and args.backend == 'pbs' and not _PBS_POLICY:
         raise ValueError('PBS submission requires --pbs-policy')
@@ -1750,10 +1771,8 @@ def run_controller(args):
     return last_result
 
 def add_controller_status_arguments(parser):
+    _add_controller_path_arguments(parser)
     parser.add_argument('--stage1-run-root', default=str(DEFAULT_STAGE1_RUN_ROOT))
-    parser.add_argument('--stage2-manifest', default=str(DEFAULT_STAGE2_MANIFEST))
-    parser.add_argument('--controller-state', default=str(DEFAULT_STAGE2_CONTROLLER_STATE))
-    parser.add_argument('--pid-file', default=str(DEFAULT_STAGE2_PID_FILE))
     parser.add_argument('--backend', default='')
     parser.add_argument('--pbs-host', '--host-15', dest='host_15', default=DEFAULT_REMOTE_HOST)
     parser.add_argument('--slurm-host', '--host-27', dest='host_27', default=os.environ.get('NNPGEN_SLURM_HOST', DEFAULT_REMOTE_HOST))
@@ -1766,6 +1785,7 @@ def add_controller_status_arguments(parser):
 
 
 def run_controller_status(args):
+    _resolve_controller_paths(args)
     stage1_run_root = abs_path(args.stage1_run_root)
     manifest_path = abs_path(args.stage2_manifest)
     state_path = abs_path(args.controller_state)

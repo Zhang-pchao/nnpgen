@@ -1,31 +1,30 @@
 # NNPGEN
 
-Prepare and audit datasets for machine learning potentials. Trace a frame to its
-source, check a train/test split for overlap and connect a model to a verified
-dataset. The offline examples use synthetic inputs and need no GPU or scheduler.
+NNPGEN is a Python toolkit for preparing and auditing datasets for machine
+learning potentials. Trace frames to their sources, check for overlap between
+training and test sets and verify which inputs belong to a model.
 
-[Release 0.5.1](https://github.com/Zhang-pchao/nnpgen/releases/tag/v0.5.1) ·
+[Release 0.5.2](https://github.com/Zhang-pchao/nnpgen/releases/tag/v0.5.2) ·
 [Installation](#choose-an-installation) · [Codex Skill](#use-with-codex) ·
-[Workflows](docs/workflows.md) · [Changelog](CHANGELOG.md)
+[Workflows](docs/workflows.md) · [Changelog](CHANGELOG.md) · [MIT](LICENSE)
 
 ## Try a complete data workflow
 
-Use Python 3.9 or later in a fresh directory. These Bash commands install the
-release wheel with the extras used below. Check your active interpreter with
-`python -m nnpgen doctor --json` if the console command is missing.
+Use Python 3.9+ in a new directory. After installation this four-frame example
+runs offline on a CPU. No model, GPU or scheduler is required.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install 'nnpgen[lmdb,analysis] @ https://github.com/Zhang-pchao/nnpgen/releases/download/v0.5.1/nnpgen-0.5.1-py3-none-any.whl'
+python -m pip install 'nnpgen[lmdb,analysis] @ https://github.com/Zhang-pchao/nnpgen/releases/download/v0.5.2/nnpgen-0.5.2-py3-none-any.whl'
 nnpgen --version
 nnpgen doctor --require lmdb --require analysis
 nnpgen demo --output example
 ```
 
-Expect a verified two-frame train and two-frame test split and an exact NPY
-to LMDB round trip. Two diagnostics are intentional. The held-out composition
+Expect `PASS`, two train frames, two test frames and zero differences after
+an NPY to LMDB round trip. The held-out composition
 is absent from training (`WARN`), and two observations cannot support a lag-one
 correlation estimate (`UNVERIFIED`). Omit `--output` for a disposable demo.
 A saved demo needs a new directory.
@@ -65,60 +64,31 @@ the final test set sealed during model selection.
 | Compare LAMMPS timings, force-only data or water structure | [Analysis](docs/portable-analysis.md) |
 | Build a silica interface | [Silica junction API](README_sio2_junction.md) |
 
-## Use with Codex
-
-The repository includes a [small NNPGEN Skill](.agents/skills/nnpgen/SKILL.md).
-Codex can discover it from this checkout. To use it in other projects, ask Codex
-to install this version in your user skills directory.
-
-```text
-Use $skill-installer to install https://github.com/Zhang-pchao/nnpgen/tree/v0.5.1/.agents/skills/nnpgen
-```
-
-On your next turn, try the following request.
-
-```text
-Use $nnpgen to check my Python environment, inspect data/ and preview a train/test split. Leave the input files unchanged.
-```
-
-The Skill provides instructions for Codex. Install the Python package separately
-on the machine running the commands. The CLI also works without Codex.
-
 ## Choose an installation
 
-From a checkout run `python -m pip install .` for the base CLI. To install a
-capability, use `python -m pip install '.[lmdb]'` or combine extras such as
-`'.[analysis,plot]'`. With the release URL above, change the extra inside
-`nnpgen[...]`. For offline installation, use the
-[wheelhouse instructions](docs/workflows.md#offline-installation).
+From a checkout, run `python -m pip install .` for the base CLI or
+`python -m pip install '.[dataset]'` for NPY work. See the
+[optional dependencies](docs/workflows.md#installation-options) and
+[offline installation](docs/workflows.md#offline-installation) guides.
+Run `python -m nnpgen --help` if the console command is missing.
 
-| Task | Extra | First command |
-| --- | --- | --- |
-| Check settings or summarize existing LAMMPS logs | base | `nnpgen train paired-benchmark --help` |
-| Index, audit, convert or split DP NPY data | `dataset` | `nnpgen dataset inspect --help` |
-| Convert, validate or compare LMDB | `lmdb` | `nnpgen demo` |
-| Screen periodic structures or select diverse frames | `analysis` | `nnpgen dataset similarity --help` |
-| Extract water geometry features | `analysis` | `nnpgen analysis water-extract --help` |
-| Generate parity plots | `plot` | `nnpgen train benchmark-plot --help` |
-| Build specialized SiO₂ geometries | `geo` | `nnpgen geo --help` |
-| Sample with MACE | `md` | `nnpgen md prepare --help` |
-| Evaluate a compatible potential | `deepmd` | `nnpgen train benchmark-predict --help` |
-| Develop and test | `dev` | `python -m pytest -q` |
+## Use with Codex
 
-`nnpgen doctor --json` checks the interpreter, package versions, module discovery
-and command availability on PATH. Optional modules may be absent. Use repeated
-`--require` flags to make selected capabilities mandatory. Use `python -m nnpgen`
-if the console command is missing from PATH. Run `nnpgen --debug ...` to see
-full tracebacks. Backend compatibility, accelerator support, job submission and
-model accuracy need separate tests. Site tools such as VASP, Packmol, SSH, rsync
-and schedulers must be provided by your environment.
+The optional [Skill](.agents/skills/nnpgen/SKILL.md) works in this checkout.
+For other projects ask Codex to install it. Install Python dependencies
+separately on the machine running NNPGEN.
 
-## Command reference and development
+```text
+Use $skill-installer to install https://github.com/Zhang-pchao/nnpgen/tree/v0.5.2/.agents/skills/nnpgen
+```
 
-Run `nnpgen --help`, then `nnpgen dataset --help` or the equivalent for
-`md`, `dft`, `geo`, `train`, `analysis` and `monitor`. Use the command's
-`--help` to check what it writes. Submission commands can start jobs.
-Some previews contact remote hosts or create reports and prepared inputs.
+Then try `Use $nnpgen to inspect data/ and preview a split without changing inputs.`
 
-See [site configuration and workflows](docs/workflows.md),
-[upgrading from 0.3](docs/upgrade-0.4.md) and [contributing](CONTRIBUTING.md).
+## Development and license
+
+Use `main` for releases and `devel` for integration. Read the
+[contribution guide](CONTRIBUTING.md) and [upgrade notes](docs/upgrade-0.4.md).
+
+The [MIT License](LICENSE) permits use, modification and redistribution,
+including commercial use. Keep the copyright and permission notices in all
+copies or substantial portions of the software.

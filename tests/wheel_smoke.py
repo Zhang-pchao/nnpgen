@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import tempfile
+from importlib.metadata import distribution
 from pathlib import Path
 
 from nnpgen.cli import COMMANDS
@@ -21,6 +22,12 @@ def main(mode):
     assert doctor["ok"]
     assert cli("--version").stdout.strip() == "nnpgen " + doctor["installed_version"]
     if mode == "base":
+        package = distribution("nnpgen")
+        assert package.metadata["License-Expression"] == "MIT"
+        assert package.metadata.get_all("License-File") == ["LICENSE"]
+        notice = package.read_text("licenses/LICENSE")
+        assert notice == (Path(__file__).resolve().parents[1] / "LICENSE").read_text(encoding="utf-8")
+        print("Installed MIT license and notice match the repository")
         checked = 0
         for domain, commands in COMMANDS.items():
             for command in commands:

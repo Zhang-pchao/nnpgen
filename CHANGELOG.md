@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.2 — 2026-12-13
+
+- Clarify [installation and MIT reuse](README.md) and verify that installed
+  wheels include the full repository copyright and permission notice.
+- Keep named DFT controller paths separate. Respect configured smoke and run
+  paths when preparing a plan. Review [existing job paths](docs/workflows.md#planning-and-controller-paths)
+  before resuming a custom job created with an older release.
+- Check the host and frame count for single-host conversions. Use the archive
+  workflow for dual Slurm runs. The revised example checks the current
+  conversion report before validating the installed dataset.
+
 ## 0.5.1 — 2026-12-12
 
 This maintenance release keeps the existing commands, scientific criteria and

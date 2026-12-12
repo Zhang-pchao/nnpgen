@@ -9,20 +9,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List
 
+from .plan import prepare_target
 from .pbs_template import check_task_name, positive_count, vasp_module_setup
 from ..config import (
     DEFAULT_REMOTE_HOST,
     PROJECT_ROOT,
     VASP15_INCAR_TEMPLATE,
     VASP15_POTCAR_ORG_DIR,
-    VASP15_ROOT,
     VASP15_RUN_ROOT,
     VASP15_SMOKE_ROOT,
 )
 from ..utils import abs_path, read_json, write_json
 
 
-ALLOWED_15_ROOT = VASP15_ROOT
 ALLOWED_15_SMOKE_ROOT = VASP15_SMOKE_ROOT
 ALLOWED_15_RUN_ROOT = VASP15_RUN_ROOT
 
@@ -36,17 +35,6 @@ def _assert_under_project(path: Path) -> None:
     p = path.resolve()
     if p != root and root not in p.parents:
         raise ValueError('Path is outside project root: {0}'.format(p))
-
-
-def _assert_target_root_15(target_root_15: Path) -> None:
-    target = Path(str(target_root_15)).resolve()
-    smoke = ALLOWED_15_SMOKE_ROOT.resolve()
-    run_root = ALLOWED_15_RUN_ROOT.resolve()
-
-    in_smoke = target == smoke or smoke in target.parents
-    in_run = target == run_root or run_root in target.parents
-    if not in_smoke and not in_run:
-        raise ValueError('target-root-15 must be under {0} or {1}'.format(smoke, run_root))
 
 
 def _run(cmd: List[str], cwd: Path = None) -> subprocess.CompletedProcess:
@@ -174,7 +162,8 @@ def _build_run_pbs_text(task_name: str, task_dir_15: str, queue: str, nodes_expr
 def add_prepare_vasp_from_manifest_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--manifest', required=True, help='Path to workflow manifest JSON')
     parser.add_argument('--job-name', default='', help='Override job name; default from manifest')
-    parser.add_argument('--target-root', '--target-root-15', dest='target_root_15', default=str(ALLOWED_15_RUN_ROOT), help='Must stay under the configured VASP run or smoke root')
+    parser.add_argument('--target-root', '--target-root-15', dest='target_root_15',
+                        help='Override the manifest mode directory under a configured smoke or run root')
     parser.add_argument('--ncore', type=positive_count, required=True)
     parser.add_argument('--queue', required=True)
     parser.add_argument('--nodes-expr', required=True)
@@ -194,16 +183,17 @@ def run_prepare_vasp_from_manifest(args: argparse.Namespace) -> Path:
     job_name = args.job_name.strip() if args.job_name else str(data.get('job_name', '')).strip()
     check_task_name(job_name)
 
-    target_root_15 = Path(args.target_root_15)
-    _assert_target_root_15(target_root_15)
+    target_mode, target_root_15 = prepare_target(
+        data, args.target_root_15, ALLOWED_15_SMOKE_ROOT, ALLOWED_15_RUN_ROOT,
+    )
+    for task in data['tasks']:
+        check_task_name(str(task.get('task_name', '')).strip())
 
     job_root_15 = '{0}/{1}'.format(str(target_root_15).rstrip('/'), job_name)
     _ssh(args.host_15, 'mkdir -p {0}'.format(shlex.quote(job_root_15)))
 
     processed = []
     reused_existing = 0
-    target_resolved = Path(str(target_root_15)).resolve()
-    target_mode = 'run' if target_resolved == ALLOWED_15_RUN_ROOT.resolve() or ALLOWED_15_RUN_ROOT.resolve() in target_resolved.parents else 'smoke'
 
     for task in data['tasks']:
         task_name = str(task.get('task_name', '')).strip()
@@ -211,7 +201,6 @@ def run_prepare_vasp_from_manifest(args: argparse.Namespace) -> Path:
         source_xyz_path = str(task.get('source_xyz_path', '')).strip()
         source_frame_index = task.get('source_frame_index_0based', None)
 
-        check_task_name(task_name)
         if not poscar_path_11:
             raise ValueError('Manifest task missing poscar_path_11: {0}'.format(task_name))
 

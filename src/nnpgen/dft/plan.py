@@ -2,7 +2,7 @@ import argparse
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 from ..config import (
     DEFAULT_PLAN_ROOT,
@@ -12,14 +12,48 @@ from ..config import (
     VASP15_PBS_TEMPLATE,
     VASP15_POTCAR_CAT_DIR,
     VASP15_POTCAR_ORG_DIR,
-    VASP15_ROOT,
+    VASP15_RUN_ROOT,
+    VASP15_SMOKE_ROOT,
     VASP_PLAN_STATUSES,
 )
 from ..manifest import resolve_records
-from .pbs_template import build_ncore_patch_plan, infer_requested_ncore, parse_pbs_template
+from .pbs_template import build_ncore_patch_plan, check_task_name, infer_requested_ncore, parse_pbs_template
 from ..utils import abs_path, ensure_dir, slugify, write_json
 
 
+def _mode_root(mode: str, smoke_root: Path, run_root: Path) -> Path:
+    if mode not in ('smoke', 'run'):
+        raise ValueError(f'Expected target_mode smoke or run, got {mode!r}')
+    root = smoke_root if mode == 'smoke' else run_root
+    if '..' in root.parts:
+        raise ValueError(f'Invalid target root: {root}')
+    return root
+
+
+def target_within(path: Path, root: Path) -> bool:
+    # Local resolution alone cannot establish containment on another host.
+    return ('..' not in path.parts and path.is_relative_to(root)
+            and path.resolve().is_relative_to(root.resolve()))
+
+
+def prepare_target(manifest: Dict, override: Optional[str], smoke_root: Path, run_root: Path,
+                   base_root: Optional[Path] = None) -> Tuple[str, Path]:
+    """Choose from configured roots. Paths recorded in a plan are informational only."""
+    mode = manifest.get('target_mode', 'run')  # Legacy manifests predate target_mode.
+    if override is None:
+        return mode, _mode_root(mode, smoke_root, run_root)
+
+    target = Path(override)
+    # Prefer the most specific match when one mode is nested under the other.
+    roots = [('run', run_root), ('smoke', smoke_root)]
+    for name, root in sorted(roots, key=lambda pair: len(pair[1].parts), reverse=True):
+        if target_within(target, root):
+            return name, target
+    # Grouped PBS also accepts explicit directories under the shared VASP root.
+    if base_root is not None and target_within(target, base_root):
+        _mode_root(mode, smoke_root, run_root)
+        return mode, target
+    raise ValueError(f'--target-root outside configured VASP directories: {target}')
 
 
 def _now() -> str:
@@ -142,10 +176,11 @@ def add_vasp_plan_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--job-name', default='', help='Plan name, default: run-root name')
     parser.add_argument('--target-mode', choices=['smoke', 'run'], default='smoke')
     parser.add_argument('--output', default='', help='Local output manifest path')
-    parser.add_argument('--max-tasks', type=int, default=2, help='Optional cap for dry-run planning')
+    parser.add_argument('--max-tasks', type=int, default=2, help='Plan at most this many POSCARs (default: 2, 0 for all)')
 
     parser.add_argument('--poscar-pool-root', default=str(DEFAULT_POSCAR_POOL_ROOT))
-    parser.add_argument('--target-root', '--target-root-15', dest='target_root_15', default=str(VASP15_ROOT))
+    parser.add_argument('--target-root', '--target-root-15', dest='target_root_15',
+                        help='Override the base directory before appending smoke or run and the job name')
     parser.add_argument('--incar-template', '--incar-template-15', dest='incar_template_15', default=str(VASP15_INCAR_TEMPLATE))
     parser.add_argument('--pbs-template', '--pbs-template-15', dest='pbs_template_15', default=str(VASP15_PBS_TEMPLATE))
     parser.add_argument('--potcar-org-dir', '--potcar-org-dir-15', dest='potcar_org_dir_15', default=str(VASP15_POTCAR_ORG_DIR))
@@ -158,8 +193,7 @@ def run_vasp_plan(args: argparse.Namespace) -> Path:
     _assert_under_project(run_root)
 
     job_name = args.job_name.strip() if args.job_name else run_root.name
-    if not job_name:
-        raise ValueError('Empty job name')
+    check_task_name(job_name)
 
     records = resolve_records(
         job_name=job_name,
@@ -172,8 +206,12 @@ def run_vasp_plan(args: argparse.Namespace) -> Path:
     if args.max_tasks is not None and args.max_tasks > 0:
         valid_records = valid_records[: args.max_tasks]
 
-    target_root_15 = Path(args.target_root_15)
-    target_base_15 = target_root_15 / args.target_mode / job_name
+    if args.target_root_15 is None:
+        target_root_15 = _mode_root(args.target_mode, VASP15_SMOKE_ROOT, VASP15_RUN_ROOT)
+    else:
+        base = Path(args.target_root_15)
+        target_root_15 = _mode_root(args.target_mode, base / 'smoke', base / 'run')
+    target_base_15 = target_root_15 / job_name
 
     incar_template_15 = Path(args.incar_template_15)
     pbs_template_15 = Path(args.pbs_template_15)

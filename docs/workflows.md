@@ -4,6 +4,34 @@ Start with the [quick start](../README.md#try-a-complete-data-workflow).
 The local conversion exercise uses synthetic data. Remote and evaluation
 examples require your own resources, inputs and authorization.
 
+## Installation options
+
+Choose extras to match the operations you need. For example, use
+`python -m pip install '.[analysis,plot]'` from a checkout. For a release wheel,
+change the names inside `nnpgen[...]` in the [quick start](../README.md#try-a-complete-data-workflow).
+Check `nnpgen --help` or a command's `--help` for parameters and outputs.
+
+| Task | Extra | First command |
+| --- | --- | --- |
+| Check settings or summarize existing LAMMPS logs | base | `nnpgen train paired-benchmark --help` |
+| Index, audit, convert or split DP NPY data | `dataset` | `nnpgen dataset inspect --help` |
+| Convert, validate or compare LMDB | `lmdb` | `nnpgen demo` |
+| Screen periodic structures or select diverse frames | `analysis` | `nnpgen dataset similarity --help` |
+| Extract water geometry features | `analysis` | `nnpgen analysis water-extract --help` |
+| Generate parity plots | `plot` | `nnpgen train benchmark-plot --help` |
+| Build specialized SiO₂ geometries | `geo` | `nnpgen geo --help` |
+| Sample with MACE | `md` | `nnpgen md prepare --help` |
+| Evaluate a compatible potential | `deepmd` | `nnpgen train benchmark-predict --help` |
+| Develop and test | `dev` | `python -m pytest -q` |
+
+`nnpgen doctor --json` checks the interpreter, package versions, module discovery
+and command availability on PATH. Optional modules may be absent. Use repeated
+`--require` flags to make selected capabilities mandatory. Use `python -m nnpgen`
+if the console command is missing from PATH. Run `nnpgen --debug ...` to see
+full tracebacks. Backend compatibility, accelerator support, job submission and
+model accuracy need separate tests. Site tools such as VASP, Packmol, SSH, rsync
+and schedulers must be provided by your environment.
+
 ## Offline installation
 
 On an internet-connected system matching the destination Python, platform
@@ -11,7 +39,7 @@ and architecture, download the release wheel and its dependencies.
 
 ```bash
 python -m pip download --only-binary=:all: --dest wheelhouse \
-  'nnpgen[lmdb,analysis] @ https://github.com/Zhang-pchao/nnpgen/releases/download/v0.5.1/nnpgen-0.5.1-py3-none-any.whl'
+  'nnpgen[lmdb,analysis] @ https://github.com/Zhang-pchao/nnpgen/releases/download/v0.5.2/nnpgen-0.5.2-py3-none-any.whl'
 ```
 
 Check the NNPGEN wheel against the release's `SHA256SUMS`. Verify the
@@ -19,7 +47,7 @@ dependencies separately. Transfer the wheelhouse to the destination and
 activate a fresh virtual environment there.
 
 ```bash
-python -m pip install --no-index --find-links wheelhouse 'nnpgen[lmdb,analysis]==0.5.1'
+python -m pip install --no-index --find-links wheelhouse 'nnpgen[lmdb,analysis]==0.5.2'
 python -m pip check
 nnpgen demo
 ```
@@ -179,12 +207,36 @@ nnpgen dataset compare-labels \
   --plot
 ```
 
+## Planning and controller paths
+
+- Set `[dft].vasp_root` in your private TOML file. Override
+  `vasp_smoke_root` or `vasp_run_root` for separate locations.
+  `dft plan` defaults to `--target-mode smoke` and at most **two** tasks,
+  even when you switch to `run`. Set `--max-tasks` deliberately and inspect
+  the selected tasks and their paths before preparation.
+- `dft prepare-from-manifest` and `dft prepare-seq-pbs` use the configured
+  root for the plan's mode. Older manifests without a mode default to `run`.
+  An explicit `--target-root` on the planner is a base for the mode subdirectory.
+  On the preparation commands it names the destination root for that mode.
+  Use the same configuration throughout and inspect overrides before writing.
+- Give each `dft controller` run a distinct `--job-name` and use that same name
+  with `dft controller-status`. The default remains `stage2_dft`. When resuming
+  a custom job created before 0.5.2, check the original manifest, controller
+  state and remote directories. Supply explicit paths if the old run shared
+  the default locations. Do not start a second controller for an active job.
+- `dft completed-to-dpdata` scans `stage2_*` directories for completed runs
+  on a single host. Use `dft archive` with a manifest for other names or
+  multiple hosts. Inspect the expected and converted frame counts.
+
 ## Remote operations
 
 These examples require an existing manifest, accessible hosts and the correct
-site-specific backends. Substitute the same named targets in all three commands.
-The PBS adapter requires working PBS tools and a site policy. Single-host
-Slurm uses the primary templates. Dual Slurm requires two distinct hosts.
+site-specific backends. Match target names to the manifest in every command.
+The examples assume entries labeled `primary` (PBS) and `secondary` (Slurm).
+The dual Slurm controller uses `slurm` and `slurm_alt` for `target_server_label`.
+For that manifest, substitute those names and use Slurm for both backends.
+Only unlabeled entries with one configured target can infer a name.
+PBS needs working PBS tools and a site policy. Dual Slurm needs distinct hosts.
 
 **Check side effects before running.** An archive preview contacts remote hosts
 and writes a local report. A recovery preview also queries the scheduler.
@@ -194,8 +246,7 @@ for a readable, nonempty model and refuses existing trajectory or final structur
 outputs. This check does not load the model. If only post-processing failed,
 review `nnpgen md submit-post --help` before retrying.
 
-Remote targets are named at invocation time, so the same manifest can move
-between clusters without code edits.
+Review the host and remote root associated with each target before connecting.
 
 ```bash
 nnpgen dft archive \
@@ -229,10 +280,13 @@ is reported as `unavailable` or `partial`, never as zero.
 and the normal VASP timing footer. It rejects converged task-key duplicates
 across targets and stages each scan in a fresh audit directory.
 
-After reviewing the dry-run report, rebuild and install a DP dataset with QA
-and a timestamped rollback backup.
+Review the preview first. Conversion can install a partial archive and moves
+an existing destination to a timestamped backup. Choose a fresh destination.
+This example stops before validation if any frames are missing or the current
+conversion did not install the dataset.
 
 ```bash
+set -euo pipefail
 nnpgen dft archive \
   --manifest plans/dft_manifest.json \
   --remote primary=login.example:/work/project/dft \
@@ -242,6 +296,17 @@ nnpgen dft archive \
   --convert \
   --dataset-root datasets/dft-dpdata
 
+python - <<'PY'
+import json
+from pathlib import Path
+
+report = json.loads(Path("datasets/dft-archive/install.json").read_text())
+summary = report["summary"]
+if report["conversion"]["status"] != "installed":
+    raise SystemExit("No current installation. Review the conversion report.")
+if report["scan_errors"] or summary["pending_frames"] or summary["failed_frames"]:
+    raise SystemExit("Incomplete archive. Review the individual frame reports.")
+PY
 nnpgen dataset validate-dpdata --dataset-root datasets/dft-dpdata
 ```
 

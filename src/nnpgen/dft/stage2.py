@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from .pbs_template import positive_count, vasp_module_setup
+from .plan import target_within
 from ..config import (
     DEFAULT_PLAN_ROOT,
     DEFAULT_REMOTE_HOST,
@@ -69,10 +70,8 @@ def _assert_under_11(path: Path) -> None:
 
 
 def _assert_under_15(path_15: str) -> None:
-    p = Path(path_15).resolve()
-    root = ALLOWED_15_ROOT.resolve()
-    if p != root and root not in p.parents:
-        raise ValueError('Path outside allowed 15 root: {0}'.format(p))
+    if not is_15_root(path_15):
+        raise ValueError(f'Path outside configured VASP directories: {path_15}')
 
 
 def _tmp_text_file(text: str) -> Path:
@@ -594,6 +593,4 @@ def run_stage2_status(args: argparse.Namespace) -> Dict[str, int]:
 
 
 def is_15_root(path_str: str) -> bool:
-    p = Path(path_str).resolve()
-    root = ALLOWED_15_ROOT.resolve()
-    return p == root or root in p.parents
+    return any(target_within(Path(path_str), root) for root in (ALLOWED_15_ROOT, VASP15_RUN_ROOT))

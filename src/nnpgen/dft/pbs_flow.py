@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from .plan import prepare_target, target_within
 from .pbs_template import check_task_name, positive_count, vasp_module_setup
 from ..config import (
     DEFAULT_REMOTE_HOST,
@@ -69,12 +70,11 @@ def _assert_under_project(path: Path) -> None:
 
 
 def _assert_target_15(path_15: Path, allow_smoke: bool, allow_run: bool) -> None:
-    p = Path(str(path_15)).resolve()
-    if p != ALLOWED_15_ROOT.resolve() and ALLOWED_15_ROOT.resolve() not in p.parents:
-        raise ValueError('Path outside allowed 15 root: {0}'.format(p))
-
-    in_smoke = (p == ALLOWED_15_SMOKE.resolve()) or (ALLOWED_15_SMOKE.resolve() in p.parents)
-    in_run = (p == ALLOWED_15_RUN.resolve()) or (ALLOWED_15_RUN.resolve() in p.parents)
+    p = Path(path_15)
+    in_smoke = target_within(p, ALLOWED_15_SMOKE)
+    in_run = target_within(p, ALLOWED_15_RUN)
+    if not (in_smoke or in_run or target_within(p, ALLOWED_15_ROOT)):
+        raise ValueError(f'Path outside configured VASP directories: {p}')
 
     if not allow_smoke and in_smoke:
         raise ValueError('smoke path not allowed for this command: {0}'.format(p))
@@ -396,7 +396,8 @@ def _patch_incar_text(template_text: str, ncore: int) -> str:
 def add_prepare_seq_pbs_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--manifest', required=True)
     parser.add_argument('--job-name', default='')
-    parser.add_argument('--target-root', '--target-root-15', dest='target_root_15', default=str(ALLOWED_15_RUN))
+    parser.add_argument('--target-root', '--target-root-15', dest='target_root_15',
+                        help='Override the manifest mode directory under a configured VASP root')
     parser.add_argument('--remote-host', '--host-15', dest='host_15', default=DEFAULT_REMOTE_HOST)
     parser.add_argument('--group-mode', choices=['composition', 'single'], default='composition')
     parser.add_argument('--execution-mode', choices=['vasp', 'mock'], default='vasp')
@@ -423,8 +424,9 @@ def run_prepare_seq_pbs_from_manifest(args: argparse.Namespace) -> Path:
     job_name = args.job_name.strip() if args.job_name else str(manifest.get('job_name', '')).strip()
     check_task_name(job_name)
 
-    target_root_15 = Path(args.target_root_15)
-    _assert_target_15(target_root_15, allow_smoke=True, allow_run=True)
+    target_mode, target_root_15 = prepare_target(
+        manifest, args.target_root_15, ALLOWED_15_SMOKE, ALLOWED_15_RUN, ALLOWED_15_ROOT,
+    )
 
     run_root_15 = str(target_root_15).rstrip('/') + '/' + job_name
     incar_template_local = _temp_file_with_text('')
@@ -588,6 +590,9 @@ def run_prepare_seq_pbs_from_manifest(args: argparse.Namespace) -> Path:
 
         group_records.append(group_info)
 
+    manifest['job_name'] = job_name
+    manifest['target_mode'] = target_mode
+    manifest['target_base_15'] = run_root_15
     manifest['step3_prepare'] = {
         'prepared_at': _now(),
         'job_name': job_name,
@@ -969,6 +974,6 @@ def run_convert_dataset(args: argparse.Namespace) -> Path:
 
 
 def run_status_router(run_root: str, host_15: str, legacy_status_func, legacy_args) -> Dict[str, int]:
-    if run_root.startswith(str(ALLOWED_15_ROOT)):
+    if any(target_within(Path(run_root), root) for root in (ALLOWED_15_ROOT, ALLOWED_15_SMOKE, ALLOWED_15_RUN)):
         return run_status_pbs(run_root_15=run_root, host_15=host_15)
     return legacy_status_func(legacy_args)
