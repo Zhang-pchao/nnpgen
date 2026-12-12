@@ -1,4 +1,4 @@
-"""Run from outside the checkout with a fresh base or lmdb wheel install."""
+"""Run from outside the checkout with a fresh base, LMDB or analysis wheel install."""
 
 import json
 import subprocess
@@ -30,6 +30,7 @@ def main(mode):
         failure = cli("doctor", "--require", "lmdb", "--json", ok=False)
         assert not json.loads(failure.stdout)["ok"]
         assert ".[lmdb]" in cli("demo", ok=False).stderr
+        assert ".[analysis]" in cli("dataset", "similarity", "--index", "absent.json", ok=False).stderr
         print(f"Base wheel passed {checked} command help checks and missing-extra diagnostics")
     elif mode == "analysis":
         cli("doctor", "--require", "analysis")

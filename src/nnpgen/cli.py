@@ -7,7 +7,7 @@ import importlib
 import json
 import sys
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional
+from typing import Dict, List, Optional
 
 from . import __version__
 
@@ -31,12 +31,8 @@ def _function_runner(add_args: str, runner: str, argv: List[str], prog: str, run
     parser = argparse.ArgumentParser(prog=prog)
     getattr(add_module, add_name)(parser)
     args = parser.parse_args(argv)
-    result = getattr(run_module, run_name)(args, *runner_kwargs)
-    if result is not None and not isinstance(result, (str, bytes)):
-        try:
-            json.dumps(result)
-        except TypeError:
-            return
+    # Runners own their output and exit policy. Avoid serializing large reports twice.
+    getattr(run_module, run_name)(args, *runner_kwargs)
 
 
 def _module_runner(module: str, argv: List[str], prog: str) -> None:
@@ -424,6 +420,8 @@ def _main(argv: List[str]) -> None:
             raise
         preferred = {"benchmark-plot": "plot", "benchmark-predict": "deepmd",
                      "predict-poscar": "deepmd"}.get(rest[1], domain)
+        if rest[1] == "similarity":
+            preferred = "analysis"
         if "lmdb" in rest[1]:
             preferred = "lmdb"
         extra = preferred if preferred in extras else extras[0]

@@ -20,13 +20,14 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from ..dataset.validation import require_valid_dp_dataset
 from ..utils import ensure_dir, write_json
 
 
 REMOTE_SCAN_SCRIPT = r'''
+set -o pipefail
 root="$1"
 find "$root" -mindepth 2 -maxdepth 2 -type d -print | sort | while IFS= read -r frame_dir; do
   system=$(basename "$(dirname "$frame_dir")")
@@ -167,11 +168,10 @@ def entry_key(entry: Mapping[str, Any]) -> Tuple[str, str]:
     return system, frame
 
 
-def entry_target_name(entry: Mapping[str, Any], targets: Mapping[str, RemoteTarget]) -> str:
+def entry_target_name(entry: Mapping[str, Any], targets: Collection[str]) -> str:
+    """Infer a sole target only for legacy entries without a target label."""
     explicit = _entry_value(entry, "remote_target", "target", "target_label", "target_server_label", "host_label")
-    if explicit in targets:
-        return explicit
-    if len(targets) == 1:
+    if not explicit and len(targets) == 1:
         return next(iter(targets))
     return explicit
 
@@ -377,6 +377,8 @@ def run_archive(args: argparse.Namespace) -> Dict[str, Any]:
     write_json(report_path, report)
     report["report_path"] = str(report_path)
     print(json.dumps(report["summary"], indent=2, sort_keys=True))
+    if report.get("conversion", {}).get("status") == "failed":
+        raise RuntimeError(f"Archive conversion failed (see {report_path}): {report['conversion']['error']}")
     return report
 
 

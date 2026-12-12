@@ -1,6 +1,6 @@
 """Neural network potential generation workflow toolkit."""
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 __all__ = ["ELEMENT_ORDER", "SCHEMA_VERSION", "__version__"]
 
 

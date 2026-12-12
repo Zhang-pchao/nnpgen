@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 from ..config import PROJECT_ROOT
-from .submit import _collect_status_json_paths, _now, _parse_job_id, run_status
+from .submit import _collect_status_json_paths, _now, _parse_job_id, _preflight_frame, run_status
 from ..utils import abs_path, read_json, write_json
 
 
@@ -148,29 +148,27 @@ def run_stage1_submit_controlled(args: argparse.Namespace) -> Dict[str, int]:
         slots = max(0, int(args.max_active_md) - active)
         to_submit = min(slots, int(args.max_new_submissions))
 
-        submitted_now = 0
         if to_submit > 0:
-            frame_infos = _collect_frame_info_paths(run_root)
-            for info_path in frame_infos:
+            pending = []
+            checked_models = set()
+            for info_path in _collect_frame_info_paths(run_root):
                 info = read_json(info_path)
                 status = _map_to_stage1_status(info.get("status", "planned"))
-                if status == "planned":
-                    pass
-                elif status == "failed" and args.retry_failed:
-                    pass
-                else:
+                if status != "planned" and not (status == "failed" and args.retry_failed):
                     continue
+                if not args.dry_run:
+                    _preflight_frame(info_path, info, checked_models)
+                if len(pending) < to_submit:
+                    pending.append((info_path, info))
 
+            for info_path, info in pending:
                 md_job_id, post_job_id = _submit_one_frame(info_path, info, dry_run=args.dry_run)
                 if not args.dry_run:
                     _write_submission_update(info_path, info, md_job_id, post_job_id)
-                submitted_now += 1
                 print(
                     f"{'planned' if args.dry_run else 'submitted'}_frame={info_path.parent.name} system={info.get('system_name','')} "
                     f"md_job_id={md_job_id} post_job_id={post_job_id or '-'}"
                 )
-                if submitted_now >= to_submit:
-                    break
 
         if args.dry_run or not args.continuous:
             return _stage1_counts(run_root)

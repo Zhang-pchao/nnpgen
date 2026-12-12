@@ -8,8 +8,8 @@ import math
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from ..utils import write_new_json
-from .provenance import iter_frames, load_index
+from . import _audit
+from .provenance import iter_frames
 
 
 SCHEMA = "nnpgen.coverage.v1"
@@ -129,15 +129,7 @@ def coverage_report(index, *, against=None, output=None, max_examples=5, fail_on
         raise ValueError("--max-examples must be a nonnegative integer")
     if fail_on not in ("never", "warning"):
         raise ValueError("Expected --fail-on never or warning")
-    primary = load_index(index)
-    other = load_index(against) if against is not None else None
-    if output is not None:
-        output = Path(output).expanduser()
-        if output.is_symlink() or output.exists():
-            raise FileExistsError(f"Choose a new report path: {output}")
-        output = output.resolve()
-        if any(output.is_relative_to(i.root) for i in (primary, other) if i is not None):
-            raise ValueError("Write the report outside the dataset roots")
+    primary, other, output = _audit.prepare(index, against, output)
 
     summary, groups, values = _collect(primary, max_examples)
     reference, ref_groups, ref_values = None, {}, None
@@ -190,12 +182,7 @@ def coverage_report(index, *, against=None, output=None, max_examples=5, fail_on
             "limits": "No local geometry, independence or model accuracy assessment. No frames removed.",
         },
     }
-    primary.check_unchanged()
-    if other is not None:
-        other.check_unchanged()
-    if output is not None:
-        write_new_json(output, report)
-    return report
+    return _audit.finish(primary, other, output, report)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:

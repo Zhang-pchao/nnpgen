@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Tuple
 
 from ..config import (
     DEFAULT_CONDA_ENV,
+    DEFAULT_CONFIG,
     DEFAULT_CPUS_PER_TASK,
     DEFAULT_DEVICE,
     DEFAULT_FRICTION_PER_FS,
@@ -260,6 +261,47 @@ def _prepare_run_root(job_name: str, force: bool) -> Path:
     return run_root
 
 
+def _check_mace_model(path: Path) -> None:
+    if not path.is_file():
+        raise FileNotFoundError(f"MACE model not found: {path}. Set --model-path before submission.")
+    with path.open("rb") as handle:
+        if not handle.read(1):
+            raise ValueError(f"Empty MACE model: {path}")
+
+
+def _preflight_frame(info_path: Path, info: Dict, checked_models: set) -> None:
+    """Check a real submission without imposing MACE requirements on custom scripts."""
+    paths = info.get("paths", {})
+    directory = Path(paths.get("frame_dir") or info_path.parent)
+    script = Path(paths.get("run_sbatch") or directory / "run.sbatch")
+    post = Path(paths.get("post_sbatch") or directory / "post.sbatch")
+    if not script.is_file():
+        raise FileNotFoundError(f"Missing run.sbatch: {script}")
+    if info.get("lightweight_poscar_only") and not post.is_file():
+        raise FileNotFoundError(f"Missing post.sbatch: {post}")
+
+    params = info.get("md_parameters", {})
+    builtin = params.get("builtin_mace")
+    if builtin is None:
+        # Previously prepared runs have no template marker.
+        text = read_text(script)
+        builtin = "-m nnpgen.md.mace " in text and "--model-path " in text
+    if not builtin:
+        return
+
+    for key, name in (("traj_xyz", "traj.xyz"), ("final_xyz", "final.xyz"), ("final_poscar", "POSCAR")):
+        output = Path(paths.get(key) or directory / name)
+        if output.exists() or output.is_symlink():
+            raise FileExistsError(
+                f"Existing MD output: {output}. Prepare a fresh run, or use md submit-post "
+                "if MD completed and only post-processing failed."
+            )
+    model = Path(params.get("model_path") or "")
+    if model not in checked_models:
+        _check_mace_model(model)
+        checked_models.add(model)
+
+
 def prepare_runs(args: argparse.Namespace) -> Tuple[Path, List[Dict], List[Dict], int]:
     from ..io_xyz import read_frames, write_frame_xyz
 
@@ -278,6 +320,7 @@ def prepare_runs(args: argparse.Namespace) -> Tuple[Path, List[Dict], List[Dict]
     input_paths, discovered_count = _resolve_input_paths(args)
 
     template_path = abs_path(args.template)
+    builtin_mace = template_path == DEFAULT_CONFIG.md_template.resolve()
     post_template_path = abs_path(args.post_template)
     model_path = abs_path(args.model_path)
     conda_env = str(abs_path(args.conda_env)) if "/" in args.conda_env else args.conda_env
@@ -421,6 +464,7 @@ def prepare_runs(args: argparse.Namespace) -> Tuple[Path, List[Dict], List[Dict]
                     "frame_max": args.frame_max,
                 },
                 "md_parameters": {
+                    "builtin_mace": builtin_mace,
                     "steps": args.steps,
                     "interval": args.interval,
                     "temperature": args.temperature,
@@ -498,6 +542,12 @@ def submit_runs(prepared: List[Dict], dry_run: bool, lightweight: bool) -> Dict[
     md_job_ids: List[str] = []
     post_job_ids: List[str] = []
 
+    if not dry_run:
+        checked_models = set()
+        for entry in prepared:
+            info_path = entry["frame_info_path"]
+            _preflight_frame(info_path, read_json(info_path), checked_models)
+
     for entry in prepared:
         frame_dir = entry["frame_dir"]
         sbatch_path = entry["run_sbatch"]
@@ -539,6 +589,9 @@ def submit_runs(prepared: List[Dict], dry_run: bool, lightweight: bool) -> Dict[
 
 
 def run_prepare_or_submit(args: argparse.Namespace, do_submit: bool) -> Tuple[Path, List[Dict], Dict[str, List[str]], List[Dict], int]:
+    if do_submit and not args.dry_run and abs_path(args.template) == DEFAULT_CONFIG.md_template.resolve():
+        # Validate before --force can archive a previous run.
+        _check_mace_model(abs_path(args.model_path))
     run_root, prepared, system_summaries, discovered_count = prepare_runs(args)
     print(f"Prepared run root: {run_root}")
     print(f"Discovered xyz: {discovered_count}, systems: {len(system_summaries)}, selected frames: {len(prepared)}")

@@ -1,0 +1,4 @@
+interface:
+  display_name: "NNPGEN"
+  short_description: "Audit potential datasets and verify training splits"
+  default_prompt: "Use $nnpgen to check my dataset and preview a reproducible train/test split without changing the inputs."

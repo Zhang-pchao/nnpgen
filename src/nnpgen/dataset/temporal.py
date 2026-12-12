@@ -9,8 +9,8 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from ..utils import write_new_json
-from .provenance import iter_frames, load_index
+from . import _audit
+from .provenance import iter_frames
 from .quality import POLICIES, _identity, _location
 
 
@@ -154,15 +154,7 @@ def temporal_report(index, *, against=None, lags=(1,), guard_frames=None, max_ex
     if type(max_examples) is not int or max_examples < 0 or fail_on not in POLICIES:
         raise ValueError("Expected nonnegative --max-examples and a valid --fail-on policy")
 
-    primary = load_index(index)
-    reference = load_index(against) if against is not None else None
-    if output is not None:
-        output = Path(output).expanduser()
-        if output.is_symlink() or output.exists():
-            raise FileExistsError(f"Choose a new report path: {output}")
-        output = output.resolve()
-        if any(obj and output.is_relative_to(obj.root) for obj in (primary, reference)):
-            raise ValueError("Write the temporal report outside the dataset roots")
+    primary, reference, output = _audit.prepare(index, against, output)
 
     sources, coverage = _collect(primary, True, max_examples)
     provenance = {"index": coverage}
@@ -172,9 +164,6 @@ def temporal_report(index, *, against=None, lags=(1,), guard_frames=None, max_ex
         refs, provenance["against"] = _collect(reference, False, max_examples)
         missing = any(side["missing"]["count"] for side in provenance.values())
         cross = _cross(sources, refs, guard_frames or 0, max_examples, missing)
-    primary.check_unchanged()
-    if reference is not None:
-        reference.check_unchanged()
 
     unverified = any(side["missing"]["count"] or side["ambiguous"]["times"] for side in provenance.values())
     unverified |= any(item["undefined"] for entry in series for item in entry["lags"])
@@ -194,9 +183,7 @@ def temporal_report(index, *, against=None, lags=(1,), guard_frames=None, max_ex
             "limits": "No physical acceptance or independence test. Two pairs always give unit absolute correlation.",
         },
     }
-    if output is not None:
-        write_new_json(output, report)
-    return report
+    return _audit.finish(primary, reference, output, report)
 
 
 def add_arguments(parser: argparse.ArgumentParser):

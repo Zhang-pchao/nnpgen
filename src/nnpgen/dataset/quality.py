@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from ..utils import write_new_json
+from . import _audit
 
 
 SCHEMA = "nnpgen.quality.v1"
@@ -149,7 +149,7 @@ def quality_report(
     """Return diagnostics without changing either dataset or deciding scientific acceptance."""
     import numpy as np
 
-    from .provenance import iter_frames, load_index
+    from .provenance import iter_frames
 
     if max_force is not None and (not math.isfinite(max_force) or max_force < 0):
         raise ValueError("--max-force must be finite and nonnegative")
@@ -165,16 +165,8 @@ def quality_report(
     if fail_on not in POLICIES:
         raise ValueError(f"Unknown --fail-on policy: {fail_on}")
 
-    primary = load_index(index)
-    other = load_index(against) if against is not None else None
-    if output is not None:
-        output = Path(output).expanduser()
-        if output.exists() or output.is_symlink():
-            raise FileExistsError(f"Choose a new report path: {output}")
-        output = output.resolve()
-        for checked in (primary, other):
-            if checked is not None and output.is_relative_to(checked.root):
-                raise ValueError("Write the quality report outside the dataset roots")
+    primary, other, output = _audit.prepare(index, against, output)
+
     findings = {
         "duplicate_geometry": _finding("warning"),
         "conflicting_labels": _finding(),
@@ -231,9 +223,6 @@ def quality_report(
     if not frames or frames != len(primary.rows):
         raise ValueError("Frame traversal did not match a nonempty index")
     del seen
-    primary.check_unchanged()
-    if other is not None:
-        other.check_unchanged()
     coverage = _cross_checks(primary.rows, other.rows, findings, max_examples) if other is not None else {}
     unverified = any(check["status"] == "unverified" for check in coverage.values())
     errors = any(f["count"] and f["severity"] == "error" for f in findings.values())
@@ -264,9 +253,7 @@ def quality_report(
             "limits": "No near-duplicate or temporal independence test. Findings do not establish physical validity.",
         },
     }
-    if output is not None:
-        write_new_json(output, report)
-    return report
+    return _audit.finish(primary, other, output, report)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:

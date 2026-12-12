@@ -16,7 +16,8 @@ A fixed-type periodic system has `type.raw`, `type_map.raw` and one or more
 and `energy.npy`. Virials are optional. Use whitespace-separated type names
 and zero-based integer type indices. Use the same units and atom order in every
 frame. NPY files carry no unit declaration. Independently confirm the source
-units, periodicity and labeling protocol.
+units, periodicity and labeling protocol. If you have not kept the quick-start
+outputs, run `nnpgen demo --output example` in a fresh directory first.
 
 ```bash
 nnpgen dataset inspect --root example/source --relative-paths \

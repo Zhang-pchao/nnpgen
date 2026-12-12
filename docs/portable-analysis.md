@@ -73,10 +73,14 @@ unchanged.
 
 ## Water structural diagnostics
 
+Use a fresh output directory and a water-containing NPY system. Update the
+oxygen and hydrogen indices and geometric criteria for your own data.
+
 ```bash
 nnpgen analysis water-extract --path data/system --output features/system.npz \
   --source-id sample-a --group control --oxygen-type 0 --hydrogen-type 1 \
   --oo-cutoff 3.5 --angle-cutoff-deg 150
+printf 'group\tfeature_path\ncontrol\tsystem.npz\n' > features/tasks.tsv
 nnpgen analysis water-compare --tasks features/tasks.tsv --output reports/structure
 ```
 

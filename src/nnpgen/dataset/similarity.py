@@ -7,9 +7,9 @@ import math
 from collections import defaultdict
 from pathlib import Path
 
-from ..utils import write_new_json
+from . import _audit
 from .manifest import _read_type_metadata
-from .provenance import iter_frames, load_index
+from .provenance import iter_frames
 
 DESCRIPTORS = ("local", "pair")
 
@@ -205,14 +205,7 @@ def similarity_report(index, *, against=None, threshold=None, descriptor="local"
         raise ValueError("--select must be a positive integer")
     if type(max_examples) is not int or max_examples < 0 or fail_on not in ("never", "warning"):
         raise ValueError("Invalid example count or exit policy")
-    primary = load_index(index)
-    other = load_index(against) if against is not None else None
-    if output is not None:
-        output = Path(output).expanduser()
-        if output.exists() or output.is_symlink():
-            raise FileExistsError(f"Choose a new output path: {output}")
-        if any(output.resolve().is_relative_to(x.root) for x in (primary, other) if x is not None):
-            raise ValueError("Write the report outside the input roots")
+    primary, other, output = _audit.prepare(index, against, output)
 
     groups = _features(primary, config)
     pool = _features(other, config) if other else groups
@@ -267,12 +260,7 @@ def similarity_report(index, *, against=None, threshold=None, descriptor="local"
                   policy_failed=fail_on == "warning" and status != "PASS",
                   scope="RMS distance in periodic descriptor space. Candidates require review. "
                         "No proof of geometric equivalence, temporal independence or model accuracy.")
-    primary.check_unchanged()
-    if other:
-        other.check_unchanged()
-    if output is not None:
-        write_new_json(output, report)
-    return report
+    return _audit.finish(primary, other, output, report)
 
 
 def add_descriptor_arguments(parser):

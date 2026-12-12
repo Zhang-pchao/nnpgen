@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.1 — 2026-12-12
+
+This maintenance release keeps the existing commands, scientific criteria and
+report formats. Check exit codes in scripts that automate archive or recovery.
+
+- Start with the [quick start](README.md#try-a-complete-data-workflow) or
+  [Codex Skill](README.md#use-with-codex). The [workflow guide](docs/workflows.md)
+  covers offline installation, conversion, evaluation and remote operations.
+- Recheck dataset inputs and report destinations for quality, similarity,
+  coverage and temporal audits. Avoid serializing command reports twice and
+  point missing similarity dependencies to the analysis extra.
+- Respect explicit DFT target names and use the primary template for single-host
+  Slurm. A failed scheduler query no longer looks like an empty queue. Recovery
+  with unresolved jobs refuses to apply changes. Failed archive conversions
+  retain their report and return a nonzero exit status.
+- Check model readability and protect existing outputs before submitting
+  built-in MACE jobs. Preparation and dry runs still work without a model.
+
 ## 0.5.0 — 2026-12-12
 
 ### Structure, coverage and training records

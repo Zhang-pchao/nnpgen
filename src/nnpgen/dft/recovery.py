@@ -61,9 +61,9 @@ def query_active_jobs(target: RemoteTarget, backend: str) -> Dict[str, Set[str]]
 
     user = '$(id -un)'
     if backend == "slurm":
-        command = "squeue -h -u {0} -o '%A|%j|%T' 2>/dev/null || true".format(user)
+        command = "squeue -h -u {0} -o '%A|%j|%T'".format(user)
     elif backend == "pbs":
-        command = "qstat -u {0} 2>/dev/null || true".format(user)
+        command = "qstat -u {0}".format(user)
     else:
         raise ValueError("Unsupported scheduler backend: {0}".format(backend))
     result = subprocess.run(
@@ -112,14 +112,13 @@ def recover_manifest_entries(
     unresolved = []
 
     target_names = set(states) | set(active_jobs) | unavailable
-    target_map = {name: name for name in target_names}
     for entry in entries:
         if not isinstance(entry, dict) or str(entry.get("status", "")).lower() not in {"submitted", "running"}:
             continue
         system, frame = entry_key(entry)
-        target_name = entry_target_name(entry, target_map)
-        if not target_name:
-            unresolved.append({"system": system, "frame": frame, "reason": "unknown_target"})
+        target_name = entry_target_name(entry, target_names)
+        if target_name not in target_names:
+            unresolved.append({"system": system, "frame": frame, "target": target_name, "reason": "unknown_target"})
             continue
         if target_name in unavailable and target_name not in allowed_lost:
             unresolved.append({"system": system, "frame": frame, "target": target_name, "reason": "target_unavailable"})
@@ -170,7 +169,7 @@ def add_recovery_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--remote", dest="remote_specs", action="append", required=True, metavar="NAME=HOST:/ROOT", help="Named remote frame root; repeat for multiple targets.")
     parser.add_argument("--backend", dest="backend_specs", action="append", default=[], metavar="NAME=PBS|SLURM", help="Scheduler backend for a target; default is PBS.")
     parser.add_argument("--allow-lost-target", action="append", default=[], metavar="NAME", help="Permit recovery when this target cannot be scanned.")
-    parser.add_argument("--apply", action="store_true", help="Write recovery decisions back to the manifest.")
+    parser.add_argument("--apply", action="store_true", help="Update the manifest only if no jobs remain unresolved.")
     parser.add_argument("--report", type=Path, default=None, help="Optional JSON report path.")
 
 
@@ -178,7 +177,21 @@ def run_recovery(args: argparse.Namespace) -> Dict[str, Any]:
     manifest_path = Path(args.manifest).expanduser().resolve()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     targets = [parse_remote_spec(spec) for spec in args.remote_specs]
+    target_names = {target.name for target in targets}
+    if len(target_names) != len(targets):
+        raise ValueError("Remote target names must be unique")
     backends = dict(parse_backend_spec(spec) for spec in args.backend_specs)
+    if len(backends) != len(args.backend_specs):
+        raise ValueError("Backend target names must be unique")
+    unknown = (set(backends) | set(args.allow_lost_target)) - target_names
+    if unknown:
+        raise ValueError(f"Unknown remote target(s): {', '.join(sorted(unknown))}")
+    report_path = (
+        Path(args.report).expanduser().resolve()
+        if args.report else manifest_path.with_name(manifest_path.stem + "_recovery_report.json")
+    )
+    if report_path.resolve() == manifest_path:
+        raise ValueError("Recovery report must differ from the manifest")
     states: Dict[str, Dict[Any, Dict[str, Any]]] = {}
     active: Dict[str, Dict[str, Set[str]]] = {}
     unavailable: Set[str] = set()
@@ -187,8 +200,8 @@ def run_recovery(args: argparse.Namespace) -> Dict[str, Any]:
         try:
             states[target.name] = scan_target(target)
             active[target.name] = query_active_jobs(target, backend)
-        except (OSError, subprocess.CalledProcessError) as exc:
-            states[target.name] = {}
+        except (OSError, subprocess.SubprocessError) as exc:
+            states.setdefault(target.name, {})
             active[target.name] = {"ids": set(), "names": set()}
             unavailable.add(target.name)
             print("warning: target={0} unavailable: {1}".format(target.name, exc))
@@ -201,14 +214,16 @@ def run_recovery(args: argparse.Namespace) -> Dict[str, Any]:
         allow_lost_targets=set(args.allow_lost_target),
     )
     planned["manifest"] = str(manifest_path)
-    planned["applied"] = bool(args.apply)
-    if args.apply:
+    blocked = args.apply and planned["recovery_summary"]["unresolved"] > 0
+    planned["applied"] = bool(args.apply and not blocked)
+    if planned["applied"]:
         planned["controller_status"] = "recovered_after_outage"
         planned["updated_at"] = utc_now()
         write_json(manifest_path, planned)
-    report_path = Path(args.report).expanduser().resolve() if args.report else manifest_path.with_name(manifest_path.stem + "_recovery_report.json")
     write_json(report_path, planned)
     print(json.dumps(planned["recovery_summary"], indent=2, sort_keys=True))
+    if blocked:
+        raise RuntimeError(f"Recovery has unresolved targets. Manifest unchanged. See {report_path}")
     return planned
 
 

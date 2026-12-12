@@ -1043,7 +1043,7 @@ def _prepare_and_submit_entry_slurm(host_remote, entry, slot, walltime, auto_sub
     entry['status'] = 'prepared'
     entry['prepared_at'] = _now()
     entry['slurm_job_name'] = slurm_job_name
-    entry['remote_host'] = str(entry.get('remote_host') or host_remote)
+    entry['remote_host'] = str(host_remote)
 
     task_info = {
         'scheduler_backend': 'slurm',
@@ -1518,8 +1518,16 @@ def run_controller(args):
     if backend == 'slurm':
         run_root_remote = str(args.run_root_27).rstrip('/')
         _assert_under_27(run_root_remote)
-        host_remote = str(args.remote_host or args.host_27)
+        # One effective host must use the primary inputs, even when both host
+        # options inherited the same default or --remote-host overrides it.
+        host_remote = host_27 = str(args.remote_host or args.host_27).strip()
+        host_28 = ''
+        if not host_remote and not args.no_submit:
+            raise ValueError('Slurm submission requires --slurm-host or --remote-host')
     elif backend == 'slurm_dual':
+        host_27, host_28 = host_27.strip(), host_28.strip()
+        if not host_27 or not host_28 or host_27 == host_28:
+            raise ValueError('slurm_dual requires distinct nonempty --slurm-host and --slurm-alt-host')
         run_root_remote = str(args.run_root_27).rstrip('/')
         run_root_remote_28 = str(args.run_root_28).rstrip('/')
         _assert_under_27(run_root_remote)
@@ -1539,19 +1547,14 @@ def run_controller(args):
         'incar_template_27': str(args.incar_template_27),
         'potcar_source_27': str(args.potcar_source_27),
         'env_script_27': str(args.vasp_env_script_27),
-        'incar_template_by_host': {
-            host_27: str(args.incar_template_27),
-            host_28: str(args.incar_template_28),
-        },
-        'potcar_source_by_host': {
-            host_27: str(args.potcar_source_27),
-            host_28: str(args.potcar_source_28),
-        },
-        'env_script_by_host': {
-            host_27: str(args.vasp_env_script_27),
-            host_28: str(args.vasp_env_script_28),
-        },
+        'incar_template_by_host': {host_27: str(args.incar_template_27)},
+        'potcar_source_by_host': {host_27: str(args.potcar_source_27)},
+        'env_script_by_host': {host_27: str(args.vasp_env_script_27)},
     }
+    if backend == 'slurm_dual':
+        slurm_cfg['incar_template_by_host'][host_28] = str(args.incar_template_28)
+        slurm_cfg['potcar_source_by_host'][host_28] = str(args.potcar_source_28)
+        slurm_cfg['env_script_by_host'][host_28] = str(args.vasp_env_script_28)
 
     ensure_dir(controller_state_path.parent)
     ensure_dir(controller_log_path.parent)
@@ -1777,7 +1780,9 @@ def run_controller_status(args):
     backend = str(args.backend or manifest.get('backend') or 'pbs')
     host_27 = str(manifest.get('host_27') or args.host_27)
     host_28 = str(manifest.get('host_28') or args.host_28)
-    host_remote = str(args.remote_host or manifest.get('remote_host') or (args.host_27 if backend in {'slurm', 'slurm_dual'} else args.host_15))
+    host_remote = str(args.remote_host or manifest.get('remote_host') or (host_27 if backend in {'slurm', 'slurm_dual'} else args.host_15))
+    if backend == 'slurm':
+        host_27, host_28 = host_remote, ''
     if args.refresh:
         for e in manifest.get('entries', []):
             if backend == 'slurm_dual':
