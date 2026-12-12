@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import shutil
 import tempfile
 from collections import Counter, defaultdict
@@ -36,7 +37,26 @@ def _unit(row, strategy, block_size):
     return row["frame_id"]
 
 
-def _components(rows, strategy, block_size):
+def _guard_links(index, guard_frames, screening):
+    """Link adjacent timestamps transitively, then all requested structural neighbors."""
+    if guard_frames is not None:
+        if type(guard_frames) is not int or guard_frames < 0:
+            raise ValueError("--guard-frames must be a nonnegative integer")
+        if any(not r["source_id"] for r in index.rows):
+            raise ValueError("--guard-frames requires source_id and source_frame for every frame")
+        previous = None
+        for row in sorted(index.rows, key=lambda r: (r["source_id"], r["source_frame"])):
+            if (previous is not None and previous["source_id"] == row["source_id"]
+                    and row["source_frame"] - previous["source_frame"] <= guard_frames):
+                yield previous, row
+            previous = row
+    if screening is not None:
+        from .similarity import structure_links
+
+        yield from structure_links(index, screening["threshold_A"], screening["options"])
+
+
+def _components(rows, strategy, block_size, extra_links=()):
     """Union strategy units linked by identical geometry or a declared source frame."""
     parents = {}
     sizes = Counter()
@@ -67,6 +87,9 @@ def _components(rows, strategy, block_size):
             source = row["source_id"], row["source_frame"]
             declared += 1
             link(unit, sources.setdefault(source, unit))
+
+    for first, second in extra_links:
+        link(_unit(first, strategy, block_size), _unit(second, strategy, block_size))
 
     if len(sizes) < 2:
         raise ValueError(f"Cannot partition {len(rows)} frames into nonempty train and test sets: "
@@ -158,8 +181,21 @@ def _test_components(components, seed, ratio):
     return picked if ratio <= 0.5 else set(components).difference(picked)
 
 
-def _plan(index, strategy, block_size, seed, test_ratio):
-    components, assignment, stats = _components(index.rows, strategy, block_size)
+def _plan(index, strategy, block_size, seed, test_ratio, *, guard_frames=None, screening=None):
+    if screening is not None:
+        from .similarity import options
+
+        if (not isinstance(screening, dict) or set(screening) != {"threshold_A", "options"}
+                or not isinstance(screening["options"], dict)):
+            raise ValueError("Invalid partition screening options")
+        threshold = screening.get("threshold_A")
+        if type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold < 0:
+            raise ValueError("--similarity-threshold must be finite and nonnegative")
+        spec = screening["options"]
+        if set(spec) != {"descriptor", "neighbors", "bins"} or options(**spec) != spec:
+            raise ValueError("Invalid descriptor parameters")
+    links = _guard_links(index, guard_frames, screening)
+    components, assignment, stats = _components(index.rows, strategy, block_size, links)
     test = _test_components(components, seed, test_ratio)
     partitions = {"train": defaultdict(list), "test": defaultdict(list)}
     groups = {"train": set(), "test": set()}
@@ -185,6 +221,12 @@ def _plan(index, strategy, block_size, seed, test_ratio):
         "constraints": ["geometry_sha256", "declared (source_id, source_frame)"],
         **stats,
     }
+    if guard_frames is not None:
+        report["guard_frames"] = guard_frames
+        report["constraints"].append("same-source frame difference <= guard_frames")
+    if screening is not None:
+        report["screening"] = screening
+        report["constraints"].append("descriptor RMS distance <= threshold_A")
     return partitions, report
 
 
@@ -262,7 +304,8 @@ def _fresh(path):
 
 
 def partition(index_path, output, *, strategy="system", test_ratio=0.2, seed=0, block_size=None, dry_run=False,
-              expect_mapping=None):
+              expect_mapping=None, guard_frames=None, similarity_threshold=None,
+              descriptor="local", neighbors=None, bins=None):
     """Validate the source and stage both subsets, their indexes, and a reversible frame map."""
     if strategy not in STRATEGIES:
         raise ValueError(f"Unknown partition strategy: {strategy!r}")
@@ -283,7 +326,15 @@ def partition(index_path, output, *, strategy="system", test_ratio=0.2, seed=0, 
     for protected in (path, index.root, index.sources):
         if protected is not None and (target.is_relative_to(protected) or protected.is_relative_to(target)):
             raise ValueError(f"Partition output must not overlap the source or index: {target}")
-    partitions, report = _plan(index, strategy, block_size, seed, test_ratio)
+    screening = None
+    if similarity_threshold is not None:
+        from .similarity import options
+
+        screening = dict(threshold_A=similarity_threshold, options=options(descriptor, neighbors, bins))
+    elif descriptor != "local" or neighbors is not None or bins is not None:
+        raise ValueError("Descriptor options require --similarity-threshold")
+    partitions, report = _plan(index, strategy, block_size, seed, test_ratio,
+                               guard_frames=guard_frames, screening=screening)
     report.update(dry_run=dry_run, verified=False)
     if dry_run or expect_mapping is not None:
         report["mapping_sha256"] = _mapping(index, partitions)
@@ -320,6 +371,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                         help="Nearest feasible nonempty test fraction (default: 0.2).")
     parser.add_argument("--seed", type=int, default=0, help="Seed for deterministic tie breaking (default: 0).")
     parser.add_argument("--block-size", type=int, help="Required for block. Group by source_id and source_frame // size.")
+    from .similarity import add_descriptor_arguments
+
+    parser.add_argument("--guard-frames", type=int,
+                        help="Keep frames from the same source within this original index gap together.")
+    parser.add_argument("--similarity-threshold", type=float,
+                        help="Link all same-composition descriptor pairs within this RMS distance (A). Requires analysis.")
+    add_descriptor_arguments(parser)
     parser.add_argument("--expect-mapping", help="Refuse any assignment different from this dry-run mapping SHA-256.")
     parser.add_argument("--dry-run", action="store_true", help="Verify inputs and report assignments without writing.")
 
@@ -327,6 +385,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 def run(args):
     report = partition(args.index, args.output, strategy=args.strategy, test_ratio=args.test_ratio,
                        seed=args.seed, block_size=args.block_size, dry_run=args.dry_run,
-                       expect_mapping=args.expect_mapping)
+                       expect_mapping=args.expect_mapping, guard_frames=args.guard_frames,
+                       similarity_threshold=args.similarity_threshold, descriptor=args.descriptor,
+                       neighbors=args.neighbors, bins=args.bins)
     print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     return report

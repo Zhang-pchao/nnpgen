@@ -31,6 +31,18 @@ def main(mode):
         assert not json.loads(failure.stdout)["ok"]
         assert ".[lmdb]" in cli("demo", ok=False).stderr
         print(f"Base wheel passed {checked} command help checks and missing-extra diagnostics")
+    elif mode == "analysis":
+        cli("doctor", "--require", "analysis")
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "demo"
+            cli("demo", "--output", str(directory))
+            report = json.loads(cli("dataset", "similarity", "--index", str(directory / "index.json"),
+                                    "--match-examples", "--select", "1").stdout)
+            assert report["compared"] == 4
+            for group in report["compositions"]:
+                assert group["closest"][0]["site_match"]["status"] == "COMPUTED"
+                assert len(group["sampling"]["selected"]) == 1
+            print("Periodic structure screening, site assignment and diverse selection verified")
     elif mode == "lmdb":
         cli("doctor", "--require", "lmdb")
         with tempfile.TemporaryDirectory() as temporary:
@@ -39,6 +51,8 @@ def main(mode):
             assert result["status"] == "PASS" and result["frames_compared"] == 4
             moved = directory.rename(directory.with_name("moved"))
             assert result["quality"] == result["overlap_check"] == "PASS"
+            assert result["expected_diagnostics"] == {
+                "held_out_composition": "WARN", "short_series_correlation": "UNVERIFIED"}
             assert result["train_frames"] == result["test_frames"] == 2
             report = json.loads(cli("dataset", "verify-partition", "--index", str(moved / "index.json"),
                                     "--partition", str(moved / "partition")).stdout)
@@ -48,7 +62,7 @@ def main(mode):
             assert result["valid"] and not any(result["max_abs_difference"].values())
             print("LMDB wheel passed synthetic round trip and relocated comparison")
     else:
-        raise SystemExit("expected base or lmdb")
+        raise SystemExit("expected base, lmdb or analysis")
 
 
 if __name__ == "__main__":

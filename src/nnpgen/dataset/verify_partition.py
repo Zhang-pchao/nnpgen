@@ -30,7 +30,8 @@ def verify_partition(index, directory, *, expect_mapping=None):
             or not 0 < ratio < 1 or (strategy == "block" and (type(size) is not int or size <= 0))
             or (strategy != "block" and size is not None)):
         raise ValueError("Invalid partition parameters")
-    sets, expected = _plan(parent, strategy, size, seed, ratio)
+    sets, expected = _plan(parent, strategy, size, seed, ratio,
+                           guard_frames=report.get("guard_frames"), screening=report.get("screening"))
     digest = _mapping(parent, sets)
     if digest != _file_hash(folder / "mapping.jsonl") or (expect_mapping is not None and digest != expect_mapping):
         raise ValueError("Partition mapping differs from the expected assignments")

@@ -38,7 +38,7 @@ deepmd = ["deepmd-kit"]
 dataset = ["numpy"]
 lmdb = ["numpy", "lmdb", "msgpack"]
 geo = ["ase>=3.23", "numpy", "scipy"]
-analysis = ["numpy", "ase>=3.23"]
+analysis = ["numpy", "ase>=3.23", "scipy"]
 plot = ["matplotlib", "numpy"]
 dev = ["pytest", "numpy", "ase>=3.23", "scipy", "lmdb", "msgpack", "matplotlib", "build"]
 

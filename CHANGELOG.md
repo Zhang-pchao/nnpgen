@@ -1,6 +1,20 @@
 # Changelog
 
-## Unreleased (0.5 development)
+## 0.5.0 — 2026-12-12
+
+### Structure, coverage and training records
+
+- Screen periodic structures by local environments or pair distances, inspect
+  candidate site matches and select diverse frames. Use optional structural
+  and temporal guards when partitioning. See [similarity](docs/similarity.md).
+- Compare [distribution coverage](docs/coverage.md) by exact composition
+  and diagnose [trajectory correlations](docs/temporal.md) at original lags.
+- Bind single-file checkpoints and training configurations to verified
+  partitions and optional reports with [training records](docs/training-records.md).
+- Show the expected coverage warning and insufficient correlation support in
+  the offline demo. The analysis extra now explicitly includes SciPy.
+
+### Data integrity and splitting
 
 See the [data integrity guide](docs/data-integrity.md) for a reproducible example.
 

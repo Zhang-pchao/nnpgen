@@ -15,7 +15,7 @@ from . import __version__
 CAPABILITIES = {
     "dataset": ("numpy",),
     "lmdb": ("numpy", "lmdb", "msgpack"),
-    "analysis": ("numpy", "ase"),
+    "analysis": ("numpy", "ase", "scipy"),
     "plot": ("numpy", "matplotlib"),
     "geo": ("numpy", "ase", "scipy"),
     "md": ("numpy", "ase", "mace"),

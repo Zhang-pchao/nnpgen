@@ -1,14 +1,14 @@
 # Data quality, provenance and train/test partitions
 
-This guide applies to the 0.5 development series. For the original 0.4 commands,
+This guide applies to NNPGEN 0.5. For the original 0.4 commands,
 see the [upgrade guide](upgrade-0.4.md). Existing `split-train-test` workflows
 remain available. Use `partition` when you need frame-level evidence.
 
 ## Try it on four synthetic frames
 
-Install the [development build](../README.md#try-a-complete-data-workflow) with
+Install the [release](../README.md#try-a-complete-data-workflow) with
 the `lmdb` extra. In a fresh working directory run the following Bash commands.
-Only the demo needs LMDB. The five dataset commands require NumPy
+Only the demo needs LMDB. The five dataset commands below require NumPy
 (`dataset` extra), with ASE (`analysis` extra) for optional distance checks.
 
 ```bash
@@ -163,6 +163,16 @@ and rechecks the parent before publishing the directory. `verify-partition`
 recomputes assignments and checks both child indexes, frame links, mapping and
 report. `--expect-mapping` pins actual assignments including the parent dataset ID.
 Keep the original preview separately to record parameter choices.
+
+### Go beyond exact duplicates
+
+Review [distribution coverage](coverage.md) separately from leakage. For
+stronger isolation, inspect [periodic nearest neighbors](similarity.md) and
+[original frame lags](temporal.md). The optional partition flags
+`--similarity-threshold` and `--guard-frames` connect all qualifying pairs
+before splitting. These constraints are verified on replay. Keep the analysis
+extra available for structural checks. A [training record](training-records.md)
+can bind the resulting split to a specific model, configuration and reports.
 
 ## Interpret identity and scope
 

@@ -152,6 +152,21 @@ COMMANDS: Dict[str, Dict[str, CommandSpec]] = {
         ),
     },
     "dataset": {
+        "similarity": CommandSpec(
+            "Screen periodic environments for near neighbors and select diverse frames.",
+            add_args="nnpgen.dataset.similarity:add_arguments",
+            runner="nnpgen.dataset.similarity:run",
+        ),
+        "temporal": CommandSpec(
+            "Check original trajectory lags, correlations and split proximity.",
+            add_args="nnpgen.dataset.temporal:add_arguments",
+            runner="nnpgen.dataset.temporal:run",
+        ),
+        "coverage": CommandSpec(
+            "Compare composition, source contributions and observable distributions.",
+            add_args="nnpgen.dataset.coverage:add_arguments",
+            runner="nnpgen.dataset.coverage:run",
+        ),
         "provenance": CommandSpec(
             "Index DP NPY inputs, frame identities and source records.",
             add_args="nnpgen.dataset.provenance:add_arguments",
@@ -168,7 +183,7 @@ COMMANDS: Dict[str, Dict[str, CommandSpec]] = {
             runner="nnpgen.dataset.quality:run",
         ),
         "partition": CommandSpec(
-            "Split an indexed dataset by system, group, source block or frame.",
+            "Split an indexed dataset by system, group, source, block or frame.",
             add_args="nnpgen.dataset.partition:add_arguments",
             runner="nnpgen.dataset.partition:run",
         ),
@@ -239,6 +254,16 @@ COMMANDS: Dict[str, Dict[str, CommandSpec]] = {
         ),
     },
     "train": {
+        "record": CommandSpec(
+            "Link a model and training configuration to a verified partition.",
+            add_args="nnpgen.train.record:add_arguments",
+            runner="nnpgen.train.record:run",
+        ),
+        "verify-record": CommandSpec(
+            "Recheck a saved training record, model and dataset references.",
+            add_args="nnpgen.train.record:add_verify_arguments",
+            runner="nnpgen.train.record:run_verify",
+        ),
         "paired-benchmark": CommandSpec("Report paired LAMMPS loop timings.", module="nnpgen.train.paired_benchmark"),
         "fill-finetune-systems": CommandSpec("Fill DeepMD fine-tuning systems arrays.", module="nnpgen.train.finetune"),
         "predict-poscar": CommandSpec("Predict POSCAR structures with DeepMD and export DP data.", module="nnpgen.train.predict_poscar"),

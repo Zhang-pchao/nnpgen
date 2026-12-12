@@ -4,26 +4,24 @@ Prepare structures, check labels, build training data and audit model evaluation
 for neural network potentials. The core CLI works without a GPU, scheduler or
 model checkpoint. Install numerical backends only for the tasks you use.
 
-**[Stable release 0.4.0](https://github.com/Zhang-pchao/nnpgen/releases/tag/v0.4.0)**
+**[Release 0.5.0](https://github.com/Zhang-pchao/nnpgen/releases/tag/v0.5.0)**
 · [Data integrity guide](docs/data-integrity.md)
 · [Upgrade guide](docs/upgrade-0.4.md) · [Analysis and force matching](docs/portable-analysis.md)
 · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 ## Try a complete data workflow
 
-This branch contains the **0.5 development build**. Use it for provenance,
-quality checks and verifiable splits. For the previous stable workflow see the
-[0.4.0 instructions](https://github.com/Zhang-pchao/nnpgen/blob/v0.4.0/README.md).
-Use Python 3.9+ and a fresh directory. Pin a tested commit in place of
-`devel` when reproducing a workflow.
+Use a fresh directory and Python 3.9+ to install the tagged GitHub wheel.
+The example uses the LMDB and analysis extras. For a smaller installation
+choose the capabilities you need from the table below.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install 'nnpgen[lmdb] @ https://github.com/Zhang-pchao/nnpgen/archive/devel.zip'
+python -m pip install 'nnpgen[lmdb,analysis] @ https://github.com/Zhang-pchao/nnpgen/releases/download/v0.5.0/nnpgen-0.5.0-py3-none-any.whl'
 nnpgen --version
-nnpgen doctor --require lmdb
+nnpgen doctor --require lmdb --require analysis
 nnpgen demo --output example
 ```
 
@@ -31,6 +29,9 @@ The demo checks two synthetic systems with different local type orders and atom
 counts. It indexes the inputs, checks quality, partitions by group, verifies
 both sides and compares NPY with LMDB. Expect `PASS`, two frames per side,
 four frames compared and zero maximum differences.
+Two expected diagnostics illustrate why a valid split needs scientific review.
+The held-out composition is absent from training (`WARN`), and a two-frame
+series cannot estimate a lag-one correlation (`UNVERIFIED`).
 Omit `--output` for a repeatable temporary check. A saved demo needs a new directory.
 No external calculation runs. A successful comparison establishes data integrity
 for this example only.
@@ -41,6 +42,7 @@ Recheck the saved split and compare its test frames against training data.
 nnpgen dataset verify-partition --index example/index.json --partition example/partition
 nnpgen dataset quality --index example/partition/test-index.json \
   --against example/partition/train-index.json --fail-on warning
+nnpgen dataset similarity --index example/index.json --match-examples --select 1
 ```
 
 For your own data, start with `nnpgen dataset provenance --root data --output index.json`.
@@ -48,11 +50,24 @@ Follow the [data integrity guide](docs/data-integrity.md) to annotate trajectori
 set quality criteria, preview a split and verify its frame mapping. Missing
 source or group information makes a cross-check inconclusive.
 
+## Review a dataset before training
+
+| Question | Guide |
+| --- | --- |
+| Which input produced a frame? Are labels consistent? | [Provenance, quality and verified splitting](docs/data-integrity.md) |
+| Are frames structurally close? Which frames add diversity? | [Periodic similarity and site matching](docs/similarity.md) |
+| Are train and test frames too close in trajectory time? | [Lag correlations and boundary checks](docs/temporal.md) |
+| Does training cover the test compositions and observed ranges? | [Distribution coverage](docs/coverage.md) |
+| Which inputs, partition and evaluation belong to a checkpoint? | [Training records](docs/training-records.md) |
+
+Keep a final test set sealed during model selection. Use development data to
+calibrate screening settings and review flagged frames before changing a split.
+
 ## Choose an installation
 
 From a checkout run `python -m pip install .` for the base CLI. To install a
 capability, use `python -m pip install '.[lmdb]'` or combine extras such as
-`'.[analysis,plot]'`. With the development URL above, change the extra inside
+`'.[analysis,plot]'`. With the release URL above, change the extra inside
 `nnpgen[...]`. For offline installation download the matching wheel, its
 dependencies and `SHA256SUMS` on a compatible system first.
 
@@ -61,6 +76,7 @@ dependencies and `SHA256SUMS` on a compatible system first.
 | Check settings or summarize existing LAMMPS logs | base | `nnpgen train paired-benchmark --help` |
 | Index, audit, convert or split DP NPY data | `dataset` | `nnpgen dataset inspect --help` |
 | Convert, validate or compare LMDB | `lmdb` | `nnpgen demo` |
+| Screen periodic structures or select diverse frames | `analysis` | `nnpgen dataset similarity --help` |
 | Extract water geometry features | `analysis` | `nnpgen analysis water-extract --help` |
 | Generate parity plots | `plot` | `nnpgen train benchmark-plot --help` |
 | Build specialized SiO₂ geometries | `geo` | `nnpgen geo --help` |

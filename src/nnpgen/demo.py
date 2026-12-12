@@ -7,6 +7,8 @@ import json
 import tempfile
 from pathlib import Path
 
+from .dataset.coverage import coverage_report
+from .dataset.temporal import temporal_report
 from .dataset.manifest import build_manifest_rows, write_manifest
 from .dataset.lmdb import convert_npy_to_lmdb, validate_lmdb, compare_npy_lmdb
 from .dataset.partition import partition
@@ -49,6 +51,14 @@ def run_demo(root: Path):
     if qa["status"] != "PASS" or cross["status"] != "PASS":
         raise ValueError("Synthetic quality or overlap checks failed")
 
+    # The split deliberately holds out a composition. Check that coverage and
+    # short-series diagnostics remain distinct from the round-trip result.
+    coverage = coverage_report(split / "test-index.json", against=split / "train-index.json",
+                               output=root / "coverage.json")
+    temporal = temporal_report(index.path, output=root / "temporal.json")
+    if coverage["findings"]["unseen_composition"]["count"] != 2 or temporal["status"] != "UNVERIFIED":
+        raise ValueError("Unexpected diagnostic results for the short synthetic series")
+
     rows, report = build_manifest_rows([source], label="synthetic")
     write_new_json(root / "inspection.json", report)
     manifest = root / "systems.tsv"
@@ -62,6 +72,8 @@ def run_demo(root: Path):
         raise ValueError(f"round trip failed: {validation['errors']} {comparison['errors']}")
     return {
         "status": "PASS", "synthetic": True, "systems": report["systems"],
+        "expected_diagnostics": {"held_out_composition": coverage["status"],
+                                 "short_series_correlation": temporal["status"]},
         "dataset_id": index.dataset_id, "quality": qa["status"], "overlap_check": cross["status"],
         "partition_verified": verified["verified"], "train_frames": verified["frames_train"],
         "test_frames": verified["frames_test"],
